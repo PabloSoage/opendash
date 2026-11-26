@@ -14,6 +14,43 @@ what is still open.
 
 ---
 
+## What it looks like
+
+<table>
+<tr>
+<td><img src="docs/screenshots/link.png" width="216" alt="Link screen: adapter connected, bus filtered, vehicle identified as A17DTJ by DENSO0100"></td>
+<td><img src="docs/screenshots/live.png" width="216" alt="Live screen: 33 parameters from the Opel catalogue at about 3 300 samples a second"></td>
+<td><img src="docs/screenshots/recording.png" width="216" alt="Recording viewer: rail pressure, boost, engine speed and pedal over one minute"></td>
+</tr>
+<tr>
+<td>The adapter, the bus and what the engine module says it is.</td>
+<td>Live data from the Opel/Vauxhall catalogue, sent by the module itself: 33 parameters at about 3 300 samples a second.</td>
+<td>The same session opened back up from its <code>.csv.gz</code>, one minute on screen.</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/health.png" width="216" alt="Health screen: two pending codes, lamp off, monitors not complete"></td>
+<td><img src="docs/screenshots/live-scanmyopel.png" width="216" alt="Live screen with the catalogue taken from ScanMyOpelCAN, Denso variant, polled"></td>
+<td></td>
+</tr>
+<tr>
+<td>Fault codes, pending and stored, and the readiness monitors.</td>
+<td>The catalogue taken from ScanMyOpelCAN, Denso variant, polled one request at a time. The pedal identifier it lists is not one this ECU answers.</td>
+<td></td>
+</tr>
+</table>
+
+None of these is a car. They were taken in the Android emulator against
+[sh705x-emu](https://github.com/PabloSoage/sh705x-emu): the Astra J's engine
+firmware running on an emulated SH7059 behind an emulated SM3, so the app
+spoke the device's protocol to it exactly as it does to the real one. The ECU
+ran from its flash alone, without the car's EEPROM, so it has no VIN: it
+answers `FF` seventeen times, blanked here. For the charts, a throwaway patch
+to the emulator swept the pedal and the crank speed in a 40-second loop; the
+rail pressure and boost targets are what the firmware computed from that.
+P2103 was provoked by having an output stage report a fault.
+
+---
+
 ## What it does
 
 - Opens a session with the device over its Wi-Fi access point and puts the CAN
