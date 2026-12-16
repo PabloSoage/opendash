@@ -558,7 +558,8 @@ fun LiveScreen(
                 apply(resolve(command.keys), resolve(command.always).toSet(), command.start, null)
             is Telemetry.Command.Preset -> {
                 val present = rows.map { it.key }.toSet()
-                val keys = presets.load(settings.catalogueModule, command.name).filter { it in present }
+                val keys = matchPresetKeys(presets.load(settings.catalogueModule, command.name), rows)
+                    .filter { it in present }
                 apply(keys, presets.always(settings.catalogueModule, command.name), command.start, command.name)
             }
             is Telemetry.Command.Start -> pendingStart = true
@@ -1080,7 +1081,9 @@ fun LiveScreen(
                                     // watch, not an addition to whatever was
                                     // left ticked from last time. Rows the
                                     // catalogue no longer has are dropped.
-                                    val keys = presets.load(settings.catalogueModule, name)
+                                    val keys = matchPresetKeys(
+                                        presets.load(settings.catalogueModule, name), rows,
+                                    )
                                     val present = rows.map { it.key }.toSet()
                                     selected.clear()
                                     for (k in keys) if (k in present) selected[k] = Unit
@@ -1618,6 +1621,26 @@ private sealed class Item {
  * module, and asking the engine about a body module parameter gets silence.
  * The standard OBD list is unaffected, being addressed functionally.
  */
+/**
+ * A group's row keys, as rows of the list on screen.
+ *
+ * A row key starts with the row's name, and names are translated: a group a
+ * catalogue publishes in English names `cat:A415_Crankshaft speed|4923|…`,
+ * which a Spanish list calls something else. So a key that is not on screen
+ * as it stands is matched on the rest of it — identifier, width, formula and
+ * unit — and taken only when exactly one row fits, so that a guess between
+ * two rows of one identifier is never made.
+ */
+private fun matchPresetKeys(keys: List<String>, rows: List<Item>): List<String> {
+    val present = rows.map { it.key }.toSet()
+    fun tail(key: String) = key.substringAfter('|', "")
+    val byTail = rows.map { it.key }.filter { it.startsWith("cat:") }.groupBy { tail(it) }
+    return keys.map { k ->
+        if (k in present || !k.startsWith("cat:")) k
+        else byTail[tail(k)]?.singleOrNull() ?: k
+    }
+}
+
 private fun targetsFor(monitor: Monitor, rows: List<Item>, module: Int, uds: Boolean): List<Monitor.Target> {
     val standard = rows.filterIsInstance<Item.Standard>().map { it.pid }
     val catalogue = rows.filterIsInstance<Item.FromCatalogue>().map { it.parameter }
