@@ -131,6 +131,65 @@ object Identifiers {
     val all: List<Entry> =
         known + unlabelled.map { Entry(it, "", Shape.RAW) }
 
+    /**
+     * The UDS identification block: ISO 14229-1 annex C, `22 F180`–`F19F`.
+     *
+     * Unlike the GM list above, these names are the standard's, not inferred
+     * from a capture; a module may leave any of them out, and the ones it
+     * answers are shown. Read in the order a person recognises them.
+     */
+    val uds: List<Entry> = listOf(
+        Entry(0xF190, "Vehicle identification number", Shape.TEXT),
+        Entry(0xF197, "System name or engine type", Shape.TEXT),
+        Entry(0xF187, "Spare part number", Shape.TEXT),
+        Entry(0xF189, "ECU software version number", Shape.TEXT),
+        Entry(0xF191, "ECU hardware number", Shape.TEXT),
+        Entry(0xF193, "System supplier ECU hardware version number", Shape.TEXT),
+        Entry(0xF195, "System supplier ECU software version number", Shape.TEXT),
+        Entry(0xF19E, "ASAM ODX file identifier", Shape.TEXT),
+        Entry(0xF1A2, "ASAM ODX file version", Shape.TEXT),
+        Entry(0xF18C, "ECU serial number", Shape.TEXT),
+        Entry(0xF18A, "System supplier identifier", Shape.TEXT),
+        Entry(0xF18B, "ECU manufacturing date", Shape.RAW),
+        Entry(0xF199, "Programming date", Shape.RAW),
+        Entry(0xF19D, "ECU installation date", Shape.RAW),
+        Entry(0xF180, "Boot software identification", Shape.TEXT),
+        Entry(0xF181, "Application software identification", Shape.TEXT),
+        Entry(0xF182, "Application data identification", Shape.TEXT),
+        Entry(0xF183, "Boot software fingerprint", Shape.RAW),
+        Entry(0xF184, "Application software fingerprint", Shape.RAW),
+        Entry(0xF185, "Application data fingerprint", Shape.RAW),
+        Entry(0xF186, "Active diagnostic session", Shape.RAW),
+        Entry(0xF188, "ECU software number", Shape.TEXT),
+        Entry(0xF18E, "Vehicle manufacturer kit assembly part number", Shape.TEXT),
+        Entry(0xF192, "System supplier ECU hardware number", Shape.TEXT),
+        Entry(0xF194, "System supplier ECU software number", Shape.TEXT),
+        Entry(0xF196, "Exhaust regulation or type approval number", Shape.TEXT),
+        Entry(0xF198, "Repair shop code or tester serial number", Shape.TEXT),
+        Entry(0xF19F, "Entity data identifier", Shape.RAW),
+    )
+
+    /** What [Diagnostics.identification] asks a UDS module. */
+    val udsAll: List<Entry> get() = uds
+
+    /**
+     * A UDS text answer as a string, or null when it is not one.
+     *
+     * Modules pad these fields to a fixed width, with spaces, zeros or 0xFF
+     * depending on the supplier, so the padding is stripped before the check
+     * rather than counted against it.
+     */
+    fun text(bytes: ByteArray): String? {
+        var end = bytes.size
+        while (end > 0) {
+            val v = bytes[end - 1].toInt() and 0xff
+            if (v == 0x00 || v == 0xff || v == 0x20) end-- else break
+        }
+        if (end == 0) return null
+        val body = bytes.copyOfRange(0, end)
+        return render(body, Shape.TEXT)
+    }
+
     /** Turn an answer into something readable, or null when it does not fit. */
     fun render(bytes: ByteArray, shape: Shape): String? = when (shape) {
         // A Byte in Kotlin is signed, so every one of these masks to 0xff

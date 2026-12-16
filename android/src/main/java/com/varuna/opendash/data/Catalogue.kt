@@ -34,6 +34,15 @@ class Catalogue(
     val parameters: List<Parameter>,
     val variants: List<Variant>,
     val modules: List<Module>,
+    /**
+     * The catalogue's identifiers are UDS data identifiers throughout.
+     *
+     * Declared by the plugin (`"protocol": "uds"` in `plugin.json`). It matters
+     * below 0x100: GDS2 lists mode 01 PIDs among its rows, so to a GM catalogue
+     * `0x000C` is engine speed over OBD, while PIWIS and ODIS mean data
+     * identifier 0x000C, read with `22 00 0C`, which is something else.
+     */
+    val uds: Boolean = false,
 ) {
     class Parameter(
         val key: String,
@@ -225,7 +234,28 @@ class Catalogue(
     fun keptTo(parameters: List<Parameter>, answered: Set<Int>): List<Parameter> =
         parameters.filter { it.pid in answered }
 
+    /**
+     * The variant a UDS module named itself, from its ODX file identifier.
+     *
+     * A VW group or Porsche module answers `22 F19E` with the name of the ODX
+     * description that fits it — `EV_ECM30TDI0117P5907401Q` — and the factory
+     * tool picks the variant by exactly that. PIWIS variants are written
+     * `<range>/<name>_<revision>` (`E2/EV_ECM30TDI0117P5907401Q_001`), so the
+     * match is on the name between the slash and the revision, case aside.
+     * Null when no variant of [module] carries it.
+     */
+    fun variantForOdx(module: String, odx: String?): String? {
+        val wanted = odx?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return null
+        val names = variantsOf(module).map { it.name }
+        fun bare(name: String) = name.substringAfterLast('/').uppercase()
+        return names.firstOrNull { bare(it) == wanted }
+            ?: names.firstOrNull { bare(it).substringBeforeLast('_') == wanted }
+            ?: names.firstOrNull { bare(it).startsWith(wanted) }
+    }
+
     companion object {
+        private val PROTOCOL_UDS = Regex("\"protocol\"\\s*:\\s*\"uds\"")
+
         /** Load a brand directory: parameters, variants and modules. */
         fun load(directory: File, language: String = "en"): Catalogue? {
             val suffix = if (language == "en") "" else ".$language"
@@ -269,7 +299,10 @@ class Catalogue(
                 }
             }
 
-            return Catalogue(directory.name, parameters, variants, modules)
+            val uds = File(directory, "plugin.json").takeIf { it.isFile }?.readText()
+                ?.let { PROTOCOL_UDS.containsMatchIn(it) } ?: false
+
+            return Catalogue(directory.name, parameters, variants, modules, uds)
         }
 
         private fun parseParameter(line: String): Parameter? {

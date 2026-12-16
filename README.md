@@ -58,6 +58,16 @@ P2103 was provoked by having an output stage report a fault.
 - Asks the car what it is. GM service `0x1A` returns the VIN, the supplier, the
   engine code and the date it was programmed, so there is no make-and-model menu
   to get wrong and a swapped engine identifies itself correctly.
+- Speaks UDS as well as GMLAN. An engine that refuses GM's `1A` is asked the
+  ISO 14229 identification block instead (`22 F190`, `F197`, `F187`, `F189`,
+  `F19E`), and from then on TesterPresent is `3E 80` and a catalogue
+  identifier below `0x100` is a data identifier, not a mode 01 PID. A VW group
+  or Porsche engine names its own variant in `F19E`, and the live screen picks
+  that variant from the catalogue, as the factory tool does. Tested end to end
+  against a Cayenne 92A V6 TDI's own software (Bosch EDC17CP44) in an emulator:
+  identified as `EV_ECM30TDI0117P5907401L`, 437 of the variant's 505
+  identifiers answering. UDS catalogues are polled; the `2C`/`AA` streaming
+  below is GMLAN's.
 - Reads standard OBD-II live data. It first asks which PIDs the engine answers,
   so nothing offered can be refused. Values and charts, any number at once.
 - Reads a module's **own** parameters, from the manufacturer's catalogue, with

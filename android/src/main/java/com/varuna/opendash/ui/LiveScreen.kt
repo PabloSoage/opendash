@@ -273,7 +273,10 @@ fun LiveScreen(
 
     /** How many of the scanned rows name something the module drives. */
     val commandable = rows.count { it.commandable }
-    val canStream = selected.isNotEmpty() &&
+    // A UDS catalogue is polled: the packets below are GMLAN's `2C`/`AA`, which a
+    // VW group or Porsche engine does not have.
+    val canStream = catalogue?.uds != true &&
+        selected.isNotEmpty() &&
         chosenParameters.size == selected.size &&
         settings.catalogueModule.isNotEmpty()
     // Rounds, not one plan. Five packets is the module's fast configuration —
@@ -316,6 +319,24 @@ fun LiveScreen(
         widths = profiles.widths(vin, moduleAddress)
     }
 
+    // A UDS module names its own variant (F19E, read by Identify). When the
+    // catalogue has a variant of that name, take it, as the factory tool does,
+    // instead of leaving a list of thirty look-alikes to choose from. Only when
+    // nothing was chosen by hand.
+    LaunchedEffect(catalogue, settings.catalogueModule, Session.vehicle) {
+        val c = catalogue ?: return@LaunchedEffect
+        if (!c.uds || settings.catalogueModule.isEmpty() || settings.catalogueVariant.isNotEmpty()) {
+            return@LaunchedEffect
+        }
+        val found = c.variantForOdx(settings.catalogueModule, Session.vehicle?.odx)
+        if (found != null) {
+            settings.catalogueVariant = found
+            // What forget() does; it is declared further down.
+            selected.clear()
+            rows = emptyList()
+        }
+    }
+
     fun profileCar() {
         probing = true
         thread {
@@ -324,6 +345,8 @@ fun LiveScreen(
                     val vin = Session.diagnostics.vin().orEmpty()
                     profileVin = vin
                     val c = catalogue ?: return@guarded
+                    // Ask the way the catalogue numbers things. See Catalogue.uds.
+                    if (c.uds) Session.diagnostics.uds = true
                     val ids = c.parametersFor(settings.catalogueModule, settings.catalogueVariant)
                         .map { it.pid }
                         .filter { it in 0..0xffff }
@@ -402,7 +425,10 @@ fun LiveScreen(
 
                         val byPid = pool.groupBy { it.pid }
                         val named = standard.map { pid ->
-                            byPid[pid.id]?.firstOrNull()?.let { Item.FromCatalogue(it, certain = true) }
+                            // Not on a UDS catalogue: there 0x000C is a data
+                            // identifier, not the mode 01 PID it shares a number with.
+                            (if (c.uds) null else byPid[pid.id]?.firstOrNull())
+                                ?.let { Item.FromCatalogue(it, certain = true) }
                                 ?: Item.Standard(pid)
                         }
                         // Everything else the module has, and "everything"
@@ -429,7 +455,7 @@ fun LiveScreen(
                             .toSet()
                         val extra = pool
                             .filter { it.rowKey !in taken }
-                            .map { Item.FromCatalogue(it, certain = it.pid <= 0xff) }
+                            .map { Item.FromCatalogue(it, certain = c.uds || it.pid <= 0xff) }
                         named + extra
                     }
                 }
@@ -469,7 +495,7 @@ fun LiveScreen(
         if (streaming && plan != null && !plan.isEmpty) {
             monitor.startStream(plan, record, "live", settings.streamDwellMs.toLong())
         } else {
-            monitor.start(targetsFor(monitor, chosen, moduleAddress), record, "live")
+            monitor.start(targetsFor(monitor, chosen, moduleAddress, catalogue?.uds == true), record, "live")
         }
     }
 
@@ -1592,10 +1618,10 @@ private sealed class Item {
  * module, and asking the engine about a body module parameter gets silence.
  * The standard OBD list is unaffected, being addressed functionally.
  */
-private fun targetsFor(monitor: Monitor, rows: List<Item>, module: Int): List<Monitor.Target> {
+private fun targetsFor(monitor: Monitor, rows: List<Item>, module: Int, uds: Boolean): List<Monitor.Target> {
     val standard = rows.filterIsInstance<Item.Standard>().map { it.pid }
     val catalogue = rows.filterIsInstance<Item.FromCatalogue>().map { it.parameter }
-    return monitor.targetsFor(standard) + monitor.targetsForCatalogue(catalogue, module)
+    return monitor.targetsFor(standard) + monitor.targetsForCatalogue(catalogue, module, uds)
 }
 
 /**

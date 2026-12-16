@@ -221,6 +221,7 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
     fun targetsForCatalogue(
         params: List<Catalogue.Parameter>,
         module: Int = Diagnostics.ENGINE,
+        uds: Boolean = false,
     ): List<Target> = params.map { p ->
         val fromBytes: (ByteArray) -> Double? = { raw ->
             if (raw.size < p.bytes) {
@@ -237,7 +238,10 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
         // the catalogue's word for it against the standard's would not fail
         // loudly — it would shift every value after it along by a byte.
         val standard = Pids.byId[p.pid]
-        val batchable = p.pid <= 0xff && standard != null && standard.bytes == p.bytes
+        // Never on a UDS catalogue, whose identifiers below 0x100 are data
+        // identifiers and not mode 01 PIDs. See Catalogue.uds.
+        val obd = p.pid <= 0xff && !uds
+        val batchable = obd && standard != null && standard.bytes == p.bytes
         Target(
             p.rowKey,
             p.name,
@@ -246,7 +250,7 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
             batchPid = if (batchable) p.pid else null,
             decode = if (batchable) fromBytes else null,
         ) {
-            val raw = if (p.pid <= 0xff) {
+            val raw = if (obd) {
                 Session.diagnostics.mode01(p.pid)
             } else {
                 Session.diagnostics.readDataByIdentifier(p.pid, txId = module)

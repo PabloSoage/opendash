@@ -107,10 +107,14 @@ class PluginRepository(context: Context) {
             // screen work on a sofa: what one car actually answered, so the
             // 21 382 rows of a marque can be cut down to the few hundred this
             // engine has without the engine being present.
+            // The English variants too, whatever the language: variant names
+            // are not translated in every catalogue (PIWIS ships one
+            // `variants.tsv` for all three languages), and Catalogue.load falls
+            // back to it. Without it a Spanish install had no modules at all.
             val optional = listOf(
-                "variants$suffix.tsv", "modules.tsv", "dtc.tsv",
+                "variants$suffix.tsv", "variants.tsv", "modules.tsv", "dtc.tsv",
                 "profiles.txt", "vehicles.txt", "actuators.tsv",
-            )
+            ).distinct()
 
             val fetched = fetchAll(source, brand, required + optional, onProgress)
             for (name in required) {

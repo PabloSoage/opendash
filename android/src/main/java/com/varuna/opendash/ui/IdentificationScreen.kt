@@ -169,13 +169,20 @@ fun IdentificationScreen() {
 
 @Composable
 private fun IdentificationRow(row: Diagnostics.Identification) {
-    val shape = Identifiers.known.firstOrNull { it.id == row.id }?.shape ?: Identifiers.Shape.RAW
-    val decoded = Identifiers.render(row.bytes, shape)
+    // A UDS identifier is two bytes and never collides with a GM local one.
+    val udsRow = row.id > 0xff
+    val shape = (if (udsRow) Identifiers.uds else Identifiers.known)
+        .firstOrNull { it.id == row.id }?.shape ?: Identifiers.Shape.RAW
+    val decoded = if (udsRow && shape == Identifiers.Shape.TEXT) {
+        Identifiers.text(row.bytes)
+    } else {
+        Identifiers.render(row.bytes, shape)
+    }
 
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
         Row(verticalAlignment = Alignment.Bottom) {
             Text(
-                String.format(Locale.ROOT, "0x%02X  %04X", row.id, row.module),
+                String.format(Locale.ROOT, if (udsRow) "0x%04X  %04X" else "0x%02X  %04X", row.id, row.module),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

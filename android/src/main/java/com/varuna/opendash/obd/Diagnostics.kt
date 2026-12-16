@@ -20,6 +20,25 @@ class Diagnostics(private val sm3: Sm3Client) {
     private val isotp = IsoTp()
 
     /**
+     * Whether the car speaks UDS (ISO 14229) rather than GMLAN.
+     *
+     * Set by [identify], from which of the two identification services the
+     * engine answers: GM's `1A 90` or UDS `22 F1 90`. It decides three things
+     * that the two get differently and a module will not forgive:
+     *
+     *  - TesterPresent. GMLAN wants a bare `3E` and refuses `3E 00`; UDS wants
+     *    the sub-function, and `3E 80` keeps the session without an answer.
+     *  - What a small identifier means. To a GM catalogue `0x000C` is mode 01
+     *    PID 0x0C; to a UDS one it is data identifier 0x000C, read with `22`.
+     *  - Which identification block to read: `1A <local id>` or `22 F1xx`.
+     *
+     * The Porsche and VW group engines (Bosch EDC17 on the Cayenne 92A V6 TDI)
+     * are UDS; the Astra's Denso engine is GMLAN.
+     */
+    @Volatile
+    var uds: Boolean = false
+
+    /**
      * Send [payload] to [txId] and wait for the answer from the matching
      * response id. Returns null on timeout.
      *
@@ -525,7 +544,9 @@ class Diagnostics(private val sm3: Sm3Client) {
         for ((index, id) in ids.withIndex()) {
             if (stop()) break
             onProgress(index, ids.size)
-            val got = if (id <= 0xff) {
+            // Below 0x100 a GM catalogue means a mode 01 PID; a UDS one means a
+            // data identifier like any other. See [uds].
+            val got = if (id <= 0xff && !uds) {
                 mode01(id, txId = module)
             } else {
                 readDataByIdentifier(id, txId = module, timeoutMs = timeoutMs)
@@ -593,19 +614,65 @@ class Diagnostics(private val sm3: Sm3Client) {
      * GM service 0x1A: how the car says what it is. This is what GDS2 asks,
      * and it beats any make-and-model menu — it works on a swapped engine.
      */
-    fun identify(txId: Int = ENGINE): VehicleId = withTesterPresent(txId) {
-        fun read(localId: Int): String? {
-            val r = request(txId, byteArrayOf(0x1A, localId.toByte())) ?: return null
-            if (r.size < 3 || (r[0].toInt() and 0xff) != 0x5A) return null
-            return String(r.copyOfRange(2, r.size), Charsets.US_ASCII).trim { it <= ' ' }
+    fun identify(txId: Int = ENGINE): VehicleId {
+        // GMLAN first, because that is what this tool was built on and the
+        // answer costs one request. A UDS engine refuses `1A` (`7F 1A 11`,
+        // service not supported) at once, so asking costs nothing there either.
+        uds = false
+        val gm = withTesterPresent(txId) {
+            fun read(localId: Int): String? {
+                val r = request(txId, byteArrayOf(0x1A, localId.toByte())) ?: return null
+                if (r.size < 3 || (r[0].toInt() and 0xff) != 0x5A) return null
+                return String(r.copyOfRange(2, r.size), Charsets.US_ASCII).trim { it <= ' ' }
+            }
+            VehicleId(
+                vin = read(0x90),
+                system = read(0x92),
+                engine = read(0x97),
+                calibration = read(0x98),
+                moduleSerial = read(0xB4),
+            )
         }
-        VehicleId(
-            vin = read(0x90),
-            system = read(0x92),
-            engine = read(0x97),
-            calibration = read(0x98),
-            moduleSerial = read(0xB4),
-        )
+        if (gm.known) return gm
+        return identifyUds(txId) ?: gm
+    }
+
+    /**
+     * UDS: the same questions through ReadDataByIdentifier, `22 F1xx`.
+     *
+     * The identifiers are ISO 14229's own, so their meaning is the standard's
+     * and not a guess: F190 the VIN, F197 the system name or engine type,
+     * F187 the spare part number and F189 the software version, F18C the
+     * serial. F19E is the ASAM ODX file the module says describes it — on a
+     * VW group or Porsche engine that is the name of its variant in the
+     * factory tool's database (`EV_ECM30TDI…`), which is exactly what a
+     * catalogue built from that database needs to pick the right rows.
+     *
+     * Returns null when the engine answers none of them, and only then marks
+     * the car as UDS.
+     */
+    private fun identifyUds(txId: Int): VehicleId? {
+        uds = true
+        val id = withTesterPresent(txId) {
+            fun read(did: Int): String? =
+                readDataByIdentifier(did, txId = txId)?.let { Identifiers.text(it) }
+            val part = read(0xF187)
+            val software = read(0xF189)
+            VehicleId(
+                vin = read(0xF190),
+                system = read(0xF19E),
+                engine = read(0xF197),
+                calibration = listOfNotNull(part, software).joinToString(" ").ifEmpty { null },
+                moduleSerial = read(0xF18C),
+                odx = read(0xF19E),
+                uds = true,
+            )
+        }
+        if (!id.known && id.calibration == null) {
+            uds = false
+            return null
+        }
+        return id
     }
 
     /**
@@ -647,7 +714,9 @@ class Diagnostics(private val sm3: Sm3Client) {
             while (running.get()) {
                 try {
                     Thread.sleep(TESTER_PRESENT_MS)
-                    if (running.get()) sm3.send(module, TESTER_PRESENT)
+                    if (running.get()) {
+                        sm3.send(module, if (uds) UDS_TESTER_PRESENT else TESTER_PRESENT)
+                    }
                 } catch (_: InterruptedException) {
                     return@thread
                 } catch (_: Exception) {
@@ -812,9 +881,17 @@ class Diagnostics(private val sm3: Sm3Client) {
      * request each rather than a full sweep of something that is not there.
      */
     fun modulesPresent(onProgress: (Int) -> Unit = {}): List<Int> = withTesterPresent {
-        MODULES.filter { module ->
+        // On UDS the same probe is `22 F1 90`, and only the powertrain pair is
+        // swept: the GM range 0x241..0x25F means nothing on such a car, and the
+        // VW group's other modules answer behind the gateway on their own ids.
+        val candidates = if (uds) (0x7E0..0x7E7).toList() else MODULES
+        candidates.filter { module ->
             onProgress(module)
-            readLocalIdentifier(0x90, module, timeoutMs = 300) != null
+            if (uds) {
+                readDataByIdentifier(0xF190, module, timeoutMs = 300) != null
+            } else {
+                readLocalIdentifier(0x90, module, timeoutMs = 300) != null
+            }
         }
     }
 
@@ -833,10 +910,14 @@ class Diagnostics(private val sm3: Sm3Client) {
         onProgress: (Int, Int) -> Unit = { _, _ -> },
     ): List<Identification> = withTesterPresent(module) {
         val out = ArrayList<Identification>()
-        for ((index, entry) in Identifiers.all.withIndex()) {
+        val list = if (uds) Identifiers.udsAll else Identifiers.all
+        for ((index, entry) in list.withIndex()) {
             if (stop()) break
-            onProgress(index, Identifiers.all.size)
-            val bytes = readLocalIdentifier(entry.id, module) ?: continue
+            onProgress(index, list.size)
+            val bytes = (
+                if (uds) readDataByIdentifier(entry.id, module, timeoutMs = 400)
+                else readLocalIdentifier(entry.id, module)
+            ) ?: continue
             if (bytes.isEmpty()) continue
             out.add(Identification(module, entry.id, entry.label, bytes))
         }
@@ -849,6 +930,10 @@ class Diagnostics(private val sm3: Sm3Client) {
         val engine: String?,
         val calibration: String?,
         val moduleSerial: String?,
+        /** UDS F19E: the module's ODX description, its variant in PIWIS/ODIS. */
+        val odx: String? = null,
+        /** Answered over UDS rather than GMLAN. */
+        val uds: Boolean = false,
     ) {
         val known: Boolean get() = !vin.isNullOrBlank() || !engine.isNullOrBlank()
     }
@@ -889,6 +974,13 @@ class Diagnostics(private val sm3: Sm3Client) {
          * sends a sub-function.
          */
         private val TESTER_PRESENT = byteArrayOf(0x3E)
+
+        /**
+         * TesterPresent, UDS style: sub-function 0 with the "suppress positive
+         * response" bit, so the session is kept and nothing comes back to be
+         * mistaken for the answer to something else.
+         */
+        private val UDS_TESTER_PRESENT = byteArrayOf(0x3E, 0x80.toByte())
 
         /** A packet declaration is a short exchange; it either lands or it does not. */
         private const val STREAM_SETUP_MS = 1000L
