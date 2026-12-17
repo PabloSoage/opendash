@@ -65,9 +65,18 @@ P2103 was provoked by having an output stage report a fault.
   or Porsche engine names its own variant in `F19E`, and the live screen picks
   that variant from the catalogue, as the factory tool does. Tested end to end
   against a Cayenne 92A V6 TDI's own software (Bosch EDC17CP44) in an emulator:
-  identified as `EV_ECM30TDI0117P5907401L`, 437 of the variant's 505
-  identifiers answering. UDS catalogues are polled; the `2C`/`AA` streaming
-  below is GMLAN's.
+  identified as `EV_ECM30TDI0117P5907401L`, 451 of the variant's 505
+  identifiers answering. On a catalogue that names models (PIWIS), the model
+  comes from the VIN's type code and the engine's `F19E`, so Scan works with
+  no module chosen: plugin, Scan, Start.
+- Polls a UDS engine as fast as it allows. That engine refuses `2C`, `2A` and
+  `23`, so there is no stream to declare; it takes up to eight identifiers in
+  one `22` and six PIDs in one mode 01 request, and both are used, waiting out
+  its "response pending" (`7F 22 78`) on the eight. The later mode 01 PIDs are
+  split into their quantities: `6D` rail pressure commanded and actual, `70`
+  boost, `78` four exhaust temperatures, `7A` DPF pressure, `61`–`63` torque.
+  On the emulated engine a 61-row group runs at 41.9 values a second, against
+  10.8 one request at a time. The `2C`/`AA` streaming below is GMLAN's.
 - Reads standard OBD-II live data. It first asks which PIDs the engine answers,
   so nothing offered can be refused. Values and charts, any number at once.
 - Reads a module's **own** parameters, from the manufacturer's catalogue, with

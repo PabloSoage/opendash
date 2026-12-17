@@ -418,9 +418,15 @@ fun LiveScreen(
                 val addresses = if (model.isEmpty()) {
                     (0x7E0..0x7E7).toList()
                 } else {
+                    // Only the powertrain pair for now: the channel lets through
+                    // replies on 0x7E8..0x7EF and the GM ranges (see
+                    // Recorded.filteredChannel and Sm3Client.worthKeeping), so a
+                    // VW group module answering on its request + 0x6A (0x7B0
+                    // for the A/C) is dropped before it arrives. Asking it would
+                    // be a quarter of a second of nothing per address.
                     c.namedModules.filter { c.modelOf(it) == model }
                         .flatMap { c.addressesByModule[it].orEmpty() }
-                        .filter { it in 0x700..0x7E7 }
+                        .filter { it in 0x7E0..0x7E7 }
                         .distinct()
                         .sorted()
                 }
