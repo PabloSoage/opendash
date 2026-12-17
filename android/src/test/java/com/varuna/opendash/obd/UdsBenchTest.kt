@@ -70,7 +70,7 @@ class UdsBenchTest {
             val started = System.currentTimeMillis()
             val answered = d.probe(ids, Diagnostics.ENGINE, onProgress = { i, n ->
                 if (i % 100 == 0) println("  probe $i/$n")
-            })
+            }, widths = c.widthsOf(pool))
             val took = System.currentTimeMillis() - started
             println("probe: ${answered.size} of ${ids.size} identifiers answered in ${took / 1000.0} s")
             assertTrue("nothing answered", answered.isNotEmpty())

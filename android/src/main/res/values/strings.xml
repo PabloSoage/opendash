@@ -94,6 +94,12 @@
     <string name="live_module">Module</string>
     <string name="live_module_here">· on this car</string>
     <string name="live_module_hint">Pick a module. The catalogue covers every one the marque fits; the ones marked are the ones this car answered on, which needs a module sweep on the identification screen first.</string>
+    <string name="live_model">Model</string>
+    <string name="live_model_all">All models</string>
+    <string name="live_detect">Find this car\'s modules</string>
+    <string name="live_detect_busy">Asking module %1$d of %2$d…</string>
+    <string name="live_detect_done">%1$d modules answered, %2$d of them named in the catalogue. The engine is chosen with its variant.</string>
+    <string name="live_detect_hint">Each module is asked for its own name (F19E), which picks the module and its variant as the factory tool does. The model comes from the list above or from the VIN. Scan does this by itself when no module is chosen.</string>
     <string name="live_variant">Variant</string>
     <string name="live_variant_all">All variants of this module</string>
     <string name="live_variant_hint">A brand catalogue is every module configuration the marque ever shipped. Narrowing to one variant is what turns a list of thousands into a list you can read.</string>

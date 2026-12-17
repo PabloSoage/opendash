@@ -90,6 +90,12 @@
     <string name="live_module">Módulo</string>
     <string name="live_module_here">· en este coche</string>
     <string name="live_module_hint">Elige un módulo. El catálogo trae todos los que monta la marca; los marcados son los que han contestado en este coche, para lo cual hay que barrer módulos antes en la pantalla de identificación.</string>
+    <string name="live_model">Modelo</string>
+    <string name="live_model_all">Todos los modelos</string>
+    <string name="live_detect">Buscar los módulos de este coche</string>
+    <string name="live_detect_busy">Preguntando al módulo %1$d de %2$d…</string>
+    <string name="live_detect_done">Han contestado %1$d módulos, %2$d de ellos con nombre en el catálogo. Queda elegido el motor con su variante.</string>
+    <string name="live_detect_hint">A cada módulo se le pregunta su propio nombre (F19E), que elige el módulo y su variante como hace la herramienta de fábrica. El modelo sale de la lista de arriba o del VIN. Escanear lo hace solo si no hay módulo elegido.</string>
     <string name="live_variant">Variante</string>
     <string name="live_variant_all">Todas las variantes de este módulo</string>
     <string name="live_variant_hint">Un catálogo de marca es toda configuración de centralita que esa marca haya montado. Elegir una variante es lo que convierte una lista de miles en una que se puede leer.</string>

@@ -253,7 +253,66 @@ class Catalogue(
             ?: names.firstOrNull { bare(it).startsWith(wanted) }
     }
 
+    /**
+     * The model a module name belongs to, where the catalogue says.
+     *
+     * PIWIS names its modules `<model>: <module>` — "Cayenne (92A): DME V6
+     * Diesel from model year 2012 (C)" — so the model is everything before the
+     * first `: `. A GDS2 catalogue does not, and has no models.
+     */
+    fun modelOf(module: String): String = module.substringBefore(": ", "")
+
+    /** The module name without its model, for a list already kept to one. */
+    fun shortName(module: String): String = module.substringAfter(": ", module)
+
+    /** Every model the catalogue names, in reading order. Empty for most. */
+    val models: List<String> = namedModules.map { modelOf(it) }.filter { it.isNotEmpty() }.distinct().sorted()
+
+    /**
+     * Models a VIN can be, from the type code in its positions 7 and 8.
+     *
+     * Porsche writes the type there: WP1ZZZ**92**Z… is a Cayenne 92A,
+     * WP0ZZZ**97**Z… a Panamera 970 or 971, WP1ZZZ**9Y**Z… a Cayenne 9YA. The
+     * model names carry the same code in brackets, "(92A)", so the match is
+     * the code's first two characters against the VIN's. It matters because
+     * one ODX name can belong to two models: EV_ECM30TDI0117P5907401L is the
+     * engine of both the Cayenne 92A (E2/…) and the Panamera 970 (G1/…).
+     */
+    fun modelsForVin(vin: String?): List<String> {
+        val code = vin?.trim()?.takeIf { it.length >= 8 }?.substring(6, 8)?.uppercase() ?: return emptyList()
+        return models.filter { model ->
+            BRACKETED.findAll(model).any { it.groupValues[1].take(2).uppercase() == code }
+        }
+    }
+
+    /**
+     * Which module at [address] named itself [odx] (its F19E), and in which of
+     * its variants: the module and variant to take, or null.
+     *
+     * Kept to [model] when one is given. Where two modules of that model at
+     * that address carry the name, the first in reading order is taken.
+     */
+    fun locate(odx: String?, address: Int, model: String = ""): Pair<String, String>? {
+        if (odx.isNullOrBlank()) return null
+        val names = modulesByAddress[address].orEmpty()
+            .filter { it in variantsByModule && (model.isEmpty() || modelOf(it) == model) }
+        for (name in names) {
+            val variant = variantForOdx(name, odx) ?: continue
+            return name to variant
+        }
+        return null
+    }
+
+    /**
+     * The widths the catalogue lists for each identifier among [parameters],
+     * which is what splitting a batched `22` answer needs to go on before the
+     * module has answered anything. See Diagnostics.readDataByIdentifiers.
+     */
+    fun widthsOf(parameters: List<Parameter>): Map<Int, Set<Int>> =
+        parameters.groupBy { it.pid }.mapValues { (_, rows) -> rows.map { it.bytes }.toSet() }
+
     companion object {
+        private val BRACKETED = Regex("\\(([0-9A-Za-z]{3,4})\\)")
         private val PROTOCOL_UDS = Regex("\"protocol\"\\s*:\\s*\"uds\"")
 
         /** Load a brand directory: parameters, variants and modules. */

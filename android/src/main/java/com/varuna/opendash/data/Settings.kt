@@ -145,6 +145,12 @@ class Settings(val context: Context) {
     var catalogueModule: String by pref(KEY_MODULE, prefs.getString(KEY_MODULE, null) ?: "") { it }
 
     /**
+     * Which model of a catalogue that names models (PIWIS: "Cayenne (92A)")
+     * the module list is kept to, or empty for all of them.
+     */
+    var catalogueModel: String by pref(KEY_MODEL, prefs.getString(KEY_MODEL, null) ?: "") { it }
+
+    /**
      * Whether a selection larger than one round of packets is rotated through
      * the module's fast configuration, or spilled into the polled overflow.
      *
@@ -222,6 +228,7 @@ class Settings(val context: Context) {
         const val KEY_TELEMETRY_PORT = "telemetry_port"
         const val KEY_TELEMETRY_HOST = "telemetry_host"
         const val KEY_MODULE = "catalogue_module"
+        const val KEY_MODEL = "catalogue_model"
         const val KEY_TREE = "recording_tree"
         const val KEY_GZIP = "compress_recordings"
         const val KEY_UPDATES = "check_updates_on_start"

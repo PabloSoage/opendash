@@ -161,6 +161,19 @@ class Diagnostics(private val sm3: Sm3Client) {
      * send: a declaration that is not acknowledged is an ordinary refusal and
      * the caller already knows what to do with one.
      */
+    /**
+     * Which frames are the answer to a request sent to [txId].
+     *
+     * A module at 0x7xx answers either on its request + 8 (most makes) or on
+     * request + 0x6A (the VW group: 0x746 asks, 0x7B0 answers), so [PAIRED]
+     * takes either.
+     */
+    private fun acceptor(txId: Int, rxId: Int): (Int) -> Boolean = when (rxId) {
+        ANY -> ({ isDiagnosticReply(it) })
+        PAIRED -> ({ it == txId + 8 || it == txId + 0x6A })
+        else -> ({ it == rxId })
+    }
+
     private fun sendSegmented(txId: Int, payload: ByteArray, rxId: Int): Boolean {
         val first = ByteArray(8)
         first[0] = (0x10 or ((payload.size shr 8) and 0x0f)).toByte()
@@ -170,8 +183,7 @@ class Diagnostics(private val sm3: Sm3Client) {
 
         // Wait to be cleared. Sending the rest blind is what makes a module
         // discard the whole reassembly and answer no for the wrong reason.
-        val accepts: (Int) -> Boolean =
-            if (rxId != ANY) ({ it == rxId }) else ({ isDiagnosticReply(it) })
+        val accepts = acceptor(txId, rxId)
         var separation = 0L
         var cleared = false
         val until = System.currentTimeMillis() + FLOW_CONTROL_MS
@@ -287,7 +299,7 @@ class Diagnostics(private val sm3: Sm3Client) {
             return null
         }
 
-        val deadline = System.currentTimeMillis() + timeoutMs
+        var deadline = System.currentTimeMillis() + timeoutMs
         var flowControlSent = false
         var answering = NONE
         var nextPoll = System.currentTimeMillis() + POLL_EVERY_MS
@@ -304,8 +316,7 @@ class Diagnostics(private val sm3: Sm3Client) {
         // single parameter selected: everything addressed functionally goes
         // through here, and every one of those requests was being answered by a
         // wheel speed frame.
-        val accepts: (Int) -> Boolean =
-            if (rxId != ANY) ({ it == rxId }) else ({ isDiagnosticReply(it) })
+        val accepts = acceptor(txId, rxId)
         while (System.currentTimeMillis() < deadline) {
             // Blocks for the slice, so this is a read and not a spin.
             sm3.receive(minOf(SLICE_MS, deadline - System.currentTimeMillis()))
@@ -327,6 +338,18 @@ class Diagnostics(private val sm3: Sm3Client) {
                 if (answering == NONE) answering = frame.id else if (frame.id != answering) continue
                 val pci = (frame.data.getOrNull(0)?.toInt() ?: 0) and 0xf0
                 val done = isotp.push(frame.id, frame.data)
+                // `7F <service> 78`: the module has the request and needs longer
+                // than P2 (50 ms on the Cayenne's engine) to answer it. The
+                // answer follows, within P2* (5 s). Taken as the answer, it made
+                // a `22` of eight identifiers fail every time -- they take the
+                // module ~95 ms -- and the real answer then arrived in the
+                // middle of the next request and spoiled that one too.
+                if (done != null && isPending(done)) {
+                    isotp.reset()
+                    flowControlSent = false
+                    deadline = maxOf(deadline, System.currentTimeMillis() + PENDING_MS)
+                    continue
+                }
                 if (done != null) {
                     // What arrived after the answer in the same drain is not
                     // this request's, and it may well be the stream's.
@@ -436,7 +459,15 @@ class Diagnostics(private val sm3: Sm3Client) {
     }
 
     /** Mode 01. Returns the data after the echoed mode and pid. */
-    fun mode01(pid: Int, txId: Int = FUNCTIONAL): ByteArray? {
+    /**
+     * Where mode 01 goes. Functionally on a GM car, as it always has; to the
+     * engine directly on a UDS one, where the gearbox (0x7E9) answers a
+     * broadcast too and, answering first, would hand back its own few PIDs as
+     * the whole answer.
+     */
+    val obdTx: Int get() = if (uds) ENGINE else FUNCTIONAL
+
+    fun mode01(pid: Int, txId: Int = obdTx): ByteArray? {
         val r = request(txId, byteArrayOf(0x01, pid.toByte()), rxId = ANY) ?: return null
         if (r.size < 2 || (r[0].toInt() and 0xff) != 0x41) return null
         return r.copyOfRange(2, r.size)
@@ -464,7 +495,7 @@ class Diagnostics(private val sm3: Sm3Client) {
      * guessing — a wrong width would not fail, it would silently shift every
      * value after it by a byte, which is the kind of bug that gets believed.
      */
-    fun mode01Batch(pids: List<Int>, txId: Int = FUNCTIONAL): Map<Int, ByteArray> {
+    fun mode01Batch(pids: List<Int>, txId: Int = obdTx): Map<Int, ByteArray> {
         if (pids.isEmpty()) return emptyMap()
         if (pids.size == 1) {
             val only = mode01(pids[0], txId) ?: return emptyMap()
@@ -480,7 +511,7 @@ class Diagnostics(private val sm3: Sm3Client) {
         var at = 1
         while (at < r.size) {
             val pid = r[at].toInt() and 0xff
-            val width = Pids.byId[pid]?.bytes ?: break
+            val width = Pids.width(pid) ?: break
             if (at + 1 + width > r.size) break
             out[pid] = r.copyOfRange(at + 1, at + 1 + width)
             at += 1 + width
@@ -517,6 +548,47 @@ class Diagnostics(private val sm3: Sm3Client) {
     }
 
     /**
+     * Service 0x22 with several identifiers in one request: `22 1057 1149 …`.
+     *
+     * Measured against the Cayenne's own EDC17 (P1248, emulated, 17 December):
+     * up to [MAX_DIDS] identifiers a request, of any width; a ninth is refused
+     * whole with `7F 22 31`. An identifier the module does not have is left
+     * out of the answer rather than failing it. The module still takes about a
+     * 10 ms task cycle per identifier — eight cost ~95 ms where one costs
+     * ~12 — so what this saves is the round trip between requests, not the
+     * module's own time.
+     *
+     * The answer is the identifiers it has, in the order asked, each followed
+     * by its data, with no lengths. [widths] says how wide each may be: the
+     * width it answered with before, or the widths the catalogue lists for
+     * it. Every way of cutting the answer into requested identifiers in
+     * order, at those widths, is tried, and only an answer that cuts exactly
+     * one way is believed. Two ways — a data byte that looks like the next
+     * identifier, or a width the catalogue did not list — return null, and
+     * the caller asks one at a time, which is slower and never wrong.
+     *
+     * Null when nothing came back, the module refused, or the answer could not
+     * be split with certainty.
+     */
+    fun readDataByIdentifiers(
+        ids: List<Int>,
+        txId: Int = ENGINE,
+        widths: Map<Int, Collection<Int>> = emptyMap(),
+        timeoutMs: Long = 600 + 30L * ids.size,
+    ): Map<Int, ByteArray>? {
+        if (ids.isEmpty()) return emptyMap()
+        val payload = ByteArray(1 + 2 * ids.size)
+        payload[0] = 0x22
+        for ((i, id) in ids.withIndex()) {
+            payload[1 + 2 * i] = (id shr 8).toByte()
+            payload[2 + 2 * i] = id.toByte()
+        }
+        val r = request(txId, payload, timeoutMs = timeoutMs) ?: return null
+        if (r.isEmpty() || (r[0].toInt() and 0xff) != 0x62) return null
+        return splitIdentifiers(r, ids, widths)
+    }
+
+    /**
      * Which of [ids] this [module] will actually answer.
      *
      * The catalogue cannot say. A brand package describes every configuration
@@ -539,11 +611,33 @@ class Diagnostics(private val sm3: Sm3Client) {
         timeoutMs: Long = 400,
         stop: () -> Boolean = { false },
         onProgress: (Int, Int) -> Unit = { _, _ -> },
+        /** The widths the catalogue lists per identifier, for splitting batches. */
+        widths: Map<Int, Collection<Int>> = emptyMap(),
     ): Map<Int, Int> = withTesterPresent(module) {
         val answered = LinkedHashMap<Int, Int>()
-        for ((index, id) in ids.withIndex()) {
+        // Eight to a request on UDS. An identifier the module lacks is simply
+        // absent from the answer, so a batch costs one round trip whatever is
+        // in it; one whose answer cannot be split for certain is asked again
+        // below, one at a time. 505 identifiers were 37 s one by one through
+        // the emulated SM3.
+        val single = if (!uds) ids else {
+            val again = ArrayList<Int>()
+            var done = 0
+            for (chunk in ids.chunked(MAX_DIDS)) {
+                if (stop()) break
+                onProgress(done, ids.size)
+                val got = readDataByIdentifiers(chunk, module, widths)
+                if (got == null) again.addAll(chunk) else got.forEach { (id, b) -> answered[id] = b.size }
+                done += chunk.size
+            }
+            // A null batch is either "none of these exist" (7F 22 31) or an
+            // answer that would not split. Only the second is worth asking
+            // again, and telling them apart costs a request each anyway.
+            again
+        }
+        for ((index, id) in single.withIndex()) {
             if (stop()) break
-            onProgress(index, ids.size)
+            onProgress(ids.size - single.size + index, ids.size)
             // Below 0x100 a GM catalogue means a mode 01 PID; a UDS one means a
             // data identifier like any other. See [uds].
             val got = if (id <= 0xff && !uds) {
@@ -567,7 +661,7 @@ class Diagnostics(private val sm3: Sm3Client) {
     /** The supported-PID bitmasks, four requests instead of ninety-six. */
     fun supportedPids(): Set<Int> = withTesterPresent {
         val masks = HashMap<Int, ByteArray>()
-        for (base in listOf(0x00, 0x20, 0x40, 0x60)) {
+        for (base in listOf(0x00, 0x20, 0x40, 0x60, 0x80, 0xA0)) {
             val m = mode01(base) ?: break
             masks[base] = m
             // bit 0 of the last byte says whether the next block exists
@@ -880,11 +974,14 @@ class Diagnostics(private val sm3: Sm3Client) {
      * that returned zeros, so it makes a cheap liveness probe: one short
      * request each rather than a full sweep of something that is not there.
      */
-    fun modulesPresent(onProgress: (Int) -> Unit = {}): List<Int> = withTesterPresent {
+    fun modulesPresent(
+        among: List<Int>? = null,
+        onProgress: (Int) -> Unit = {},
+    ): List<Int> = withTesterPresent {
         // On UDS the same probe is `22 F1 90`, and only the powertrain pair is
         // swept: the GM range 0x241..0x25F means nothing on such a car, and the
         // VW group's other modules answer behind the gateway on their own ids.
-        val candidates = if (uds) (0x7E0..0x7E7).toList() else MODULES
+        val candidates = among ?: if (uds) (0x7E0..0x7E7).toList() else MODULES
         candidates.filter { module ->
             onProgress(module)
             if (uds) {
@@ -1046,7 +1143,68 @@ class Diagnostics(private val sm3: Sm3Client) {
             txId == FUNCTIONAL -> ANY
             txId in 0x7E0..0x7E7 -> txId + 8
             txId in 0x240..0x25F -> txId + 0x400
+            txId in 0x700..0x7DE -> PAIRED
             else -> ANY
+        }
+
+        /** Either request + 8 or request + 0x6A, whichever the module uses. */
+        const val PAIRED = -3
+
+        /** How long a module that answered "pending" (NRC 0x78) is waited for: P2*. */
+        const val PENDING_MS = 5000L
+
+        /** `7F xx 78`, requestCorrectlyReceived-ResponsePending. */
+        fun isPending(r: ByteArray): Boolean =
+            r.size >= 3 && (r[0].toInt() and 0xff) == 0x7F && (r[2].toInt() and 0xff) == 0x78
+
+        /** Identifiers in one `22` request. See [readDataByIdentifiers]. */
+        const val MAX_DIDS = 8
+
+        /**
+         * Split a `62 …` answer to a request for [ids] into each identifier's
+         * bytes. [widths] are the widths each identifier may have — the one
+         * it answered with before, or the ones the catalogue lists for it;
+         * an identifier missing from it may have any. Null unless exactly one
+         * split uses the whole answer: with every width open the last
+         * identifier can always swallow the rest, so an answer is only split
+         * blind when the widths leave a single reading.
+         */
+        fun splitIdentifiers(
+            r: ByteArray,
+            ids: List<Int>,
+            widths: Map<Int, Collection<Int>>,
+        ): Map<Int, ByteArray>? {
+            fun did(at: Int) = ((r[at].toInt() and 0xff) shl 8) or (r[at + 1].toInt() and 0xff)
+            var found: List<Pair<Int, IntRange>>? = null
+            var ways = 0
+            val path = ArrayList<Pair<Int, IntRange>>()
+            // at: where the next identifier starts; next: the first of [ids]
+            // it may be (the module keeps the order and skips what it lacks).
+            fun walk(at: Int, next: Int) {
+                if (ways > 1) return
+                if (at == r.size) {
+                    if (path.isNotEmpty()) {
+                        ways++
+                        found = ArrayList(path)
+                    }
+                    return
+                }
+                if (at + 2 >= r.size) return
+                val id = did(at)
+                val index = (next until ids.size).firstOrNull { ids[it] == id } ?: return
+                val range: Iterable<Int> = widths[id]?.sorted() ?: (1..(r.size - at - 2))
+                for (w in range) {
+                    val end = at + 2 + w
+                    if (end > r.size) break
+                    path.add(id to (at + 2 until end))
+                    walk(end, index + 1)
+                    path.removeAt(path.size - 1)
+                    if (ways > 1) return
+                }
+            }
+            walk(1, 0)
+            if (ways != 1) return null
+            return found!!.associate { (id, range) -> id to r.copyOfRange(range.first, range.last + 1) }
         }
 
         /**

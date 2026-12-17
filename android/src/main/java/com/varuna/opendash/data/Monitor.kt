@@ -172,15 +172,22 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
          */
         val batchPid: Int? = null,
         val decode: ((ByteArray) -> Double?)? = null,
+        /**
+         * Set when this is a UDS data identifier, which travels eight to a `22`
+         * request once its width is known. [decode] turns its bytes into the
+         * number, and [module] is who is asked.
+         */
+        val did: Int? = null,
+        val module: Int = Diagnostics.ENGINE,
         val request: () -> Double?,
     )
 
     fun targetsFor(pids: List<Pid>): List<Target> = pids.map { pid ->
         Target(
-            "obd:" + pid.id,
+            pid.key,
             pid.name,
             pid.unit,
-            String.format(java.util.Locale.ROOT, "PID %02X", pid.id),
+            pid.identifier,
             batchPid = pid.id,
             decode = { pid.value(it) },
         ) {
@@ -237,18 +244,20 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
         // the answer is. Splitting a batched answer needs the width, and taking
         // the catalogue's word for it against the standard's would not fail
         // loudly — it would shift every value after it along by a byte.
-        val standard = Pids.byId[p.pid]
+        val standardWidth = Pids.width(p.pid)
         // Never on a UDS catalogue, whose identifiers below 0x100 are data
         // identifiers and not mode 01 PIDs. See Catalogue.uds.
         val obd = p.pid <= 0xff && !uds
-        val batchable = obd && standard != null && standard.bytes == p.bytes
+        val batchable = obd && standardWidth != null && standardWidth == p.bytes
         Target(
             p.rowKey,
             p.name,
             p.unit,
             p.identifierText,
             batchPid = if (batchable) p.pid else null,
-            decode = if (batchable) fromBytes else null,
+            decode = if (batchable || uds) fromBytes else null,
+            did = if (uds) p.pid else null,
+            module = module,
         ) {
             val raw = if (obd) {
                 Session.diagnostics.mode01(p.pid)
@@ -708,25 +717,37 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
             }
 
             // Split once, not every lap. What can go six to a request goes
-            // there; the rest keeps the one-at-a-time path it always had.
+            // there, what can go eight to a `22` goes there, and the rest keeps
+            // the one-at-a-time path it always had.
             val batched = targets.filter { it.batchPid != null && it.decode != null }
-            val singly = targets.filter { it.batchPid == null || it.decode == null }
+            val byDid = targets.filter { it.batchPid == null && it.did != null && it.decode != null }
+            val singly = targets.filter { it !in batched && it !in byDid }
+            val poll = DidPoll()
 
             while (isRunning) {
                 val lapStart = System.currentTimeMillis()
                 readings = 0
 
-                for (chunk in batched.filter(::alive).chunked(MODE01_BATCH)) {
+                // Distinct PIDs: 6D is three rows and one PID, asked once.
+                val pids = batched.filter(::alive).map { it.batchPid!! }.distinct()
+                for (chunk in pids.chunked(MODE01_BATCH)) {
                     if (!isRunning) break
                     val answers = try {
-                        Session.diagnostics.mode01Batch(chunk.map { it.batchPid!! })
+                        Session.diagnostics.mode01Batch(chunk)
                     } catch (_: Exception) {
                         emptyMap()
                     }
-                    for (t in chunk) {
+                    for (t in batched) {
+                        if (t.batchPid !in chunk) continue
                         val raw = answers[t.batchPid]
                         record(t, if (raw == null) null else t.decode!!(raw))
                     }
+                    val gap = settings.pollIntervalMs.toLong()
+                    if (gap > 0) Thread.sleep(gap)
+                }
+
+                if (byDid.isNotEmpty() && isRunning) {
+                    poll.lap(byDid.filter(::alive), { isRunning }) { t, v -> record(t, v) }
                     val gap = settings.pollIntervalMs.toLong()
                     if (gap > 0) Thread.sleep(gap)
                 }

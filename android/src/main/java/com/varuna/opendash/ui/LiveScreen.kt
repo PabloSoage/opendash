@@ -73,6 +73,7 @@ import com.varuna.opendash.obd.Actuators
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.SettingsRemote
 import com.varuna.opendash.obd.Diagnostics
+import com.varuna.opendash.obd.Identifiers
 import com.varuna.opendash.obd.Stream
 import com.varuna.opendash.ui.theme.ValueStyle
 import java.util.Locale
@@ -227,12 +228,21 @@ fun LiveScreen(
 
     // Where the chosen module answers. A module name can sit at more than one
     // address across the marque, so prefer one this car actually answered on.
-    val moduleAddress = run {
-        val addresses = catalogue?.addressesByModule?.get(settings.catalogueModule).orEmpty()
-        addresses.firstOrNull { it in Session.modulesPresent }
+    fun addressFor(module: String): Int {
+        val addresses = catalogue?.addressesByModule?.get(module).orEmpty()
+        return addresses.firstOrNull { it in Session.modulesPresent }
             ?: addresses.firstOrNull()
             ?: Diagnostics.ENGINE
     }
+    val moduleAddress = addressFor(settings.catalogueModule)
+
+    // What the last module sweep found: module -> the variant it named itself
+    // (F19E). Picking one of these from the list takes its variant with it.
+    var detected by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var detecting by remember { mutableStateOf(false) }
+    var detectDone by remember { mutableIntStateOf(0) }
+    var detectTotal by remember { mutableIntStateOf(0) }
+    var detectNote by remember { mutableStateOf<String?>(null) }
 
     // The packets to declare, if the selection can be streamed at all. Only a
     // catalogue module can: a standard OBD PID is addressed to whoever answers
@@ -328,7 +338,8 @@ fun LiveScreen(
         if (!c.uds || settings.catalogueModule.isEmpty() || settings.catalogueVariant.isNotEmpty()) {
             return@LaunchedEffect
         }
-        val found = c.variantForOdx(settings.catalogueModule, Session.vehicle?.odx)
+        val found = detected[settings.catalogueModule]
+            ?: c.variantForOdx(settings.catalogueModule, Session.vehicle?.odx)
         if (found != null) {
             settings.catalogueVariant = found
             // What forget() does; it is declared further down.
@@ -337,42 +348,119 @@ fun LiveScreen(
         }
     }
 
-    fun profileCar() {
+    /** Ask the module which of its catalogue identifiers it has. Blocking. */
+    fun profileNow() {
         probing = true
-        thread {
-            try {
-                Session.guarded {
-                    val vin = Session.diagnostics.vin().orEmpty()
-                    profileVin = vin
-                    val c = catalogue ?: return@guarded
-                    // Ask the way the catalogue numbers things. See Catalogue.uds.
-                    if (c.uds) Session.diagnostics.uds = true
-                    val ids = c.parametersFor(settings.catalogueModule, settings.catalogueVariant)
-                        .map { it.pid }
-                        .filter { it in 0..0xffff }
-                        .distinct()
-                    probeTotal = ids.size
-                    val found = Session.diagnostics.probe(
-                        ids = ids,
-                        module = moduleAddress,
-                        onProgress = { done, total -> probeDone = done; probeTotal = total },
-                    )
-                    profiles.save(vin, moduleAddress, ids.toSet(), found)
-                    answered = found.keys
-                    widths = found
-                }
-            } finally {
-                probing = false
-                probeDone = 0
+        try {
+            Session.guarded {
+                val vin = Session.diagnostics.vin().orEmpty()
+                profileVin = vin
+                val c = catalogue ?: return@guarded
+                // Ask the way the catalogue numbers things. See Catalogue.uds.
+                if (c.uds) Session.diagnostics.uds = true
+                val address = addressFor(settings.catalogueModule)
+                val pool = c.parametersFor(settings.catalogueModule, settings.catalogueVariant)
+                    .filter { it.pid in 0..0xffff }
+                val ids = pool.map { it.pid }.distinct()
+                probeTotal = ids.size
+                val found = Session.diagnostics.probe(
+                    ids = ids,
+                    module = address,
+                    onProgress = { done, total -> probeDone = done; probeTotal = total },
+                    widths = c.widthsOf(pool),
+                )
+                profiles.save(vin, address, ids.toSet(), found)
+                answered = found.keys
+                widths = found
             }
+        } finally {
+            probing = false
+            probeDone = 0
         }
     }
 
-    fun rebuild() {
+    fun profileCar() {
+        thread { profileNow() }
+    }
+
+    /**
+     * Find which of the catalogue's modules this car has, and in which variant.
+     * Blocking.
+     *
+     * A UDS module names its own ODX description when asked `22 F19E`, so the
+     * sweep is one short question per address of the model's modules. The
+     * model comes from the list when one is chosen, otherwise from the VIN's
+     * type code (see Catalogue.modelsForVin), otherwise from whichever model
+     * the engine's own name belongs to. With no model at all only the
+     * powertrain range is swept. The engine, when found, becomes the module on
+     * screen with its variant, which is what lets Scan start from nothing.
+     */
+    fun detectNow() {
+        val c = catalogue ?: return
+        detecting = true
+        detectNote = null
+        try {
+            Session.guarded {
+                val d = Session.diagnostics
+                if (c.uds) d.uds = true
+                val vehicle = Session.vehicle ?: d.identify().also { Session.vehicle = it }
+                val engineOdx = vehicle.odx
+                var model = settings.catalogueModel.takeIf { it in c.models }.orEmpty()
+                if (model.isEmpty() && c.models.isNotEmpty()) {
+                    val byVin = c.modelsForVin(vehicle.vin)
+                    val byEngine = c.models.filter { c.locate(engineOdx, Diagnostics.ENGINE, it) != null }
+                    model = byVin.firstOrNull { it in byEngine }
+                        ?: byVin.singleOrNull()
+                        ?: byEngine.singleOrNull()
+                        ?: ""
+                    if (model.isNotEmpty()) settings.catalogueModel = model
+                }
+                val addresses = if (model.isEmpty()) {
+                    (0x7E0..0x7E7).toList()
+                } else {
+                    c.namedModules.filter { c.modelOf(it) == model }
+                        .flatMap { c.addressesByModule[it].orEmpty() }
+                        .filter { it in 0x700..0x7E7 }
+                        .distinct()
+                        .sorted()
+                }
+                detectTotal = addresses.size
+                val present = ArrayList<Int>()
+                val found = LinkedHashMap<String, String>()
+                for ((i, address) in addresses.withIndex()) {
+                    detectDone = i
+                    val odx = if (address == Diagnostics.ENGINE && engineOdx != null) {
+                        engineOdx
+                    } else {
+                        d.readDataByIdentifier(0xF19E, address, timeoutMs = 250)
+                            ?.let { Identifiers.text(it) }
+                    } ?: continue
+                    present.add(address)
+                    c.locate(odx, address, model)?.let { (module, variant) -> found[module] = variant }
+                }
+                Session.modulesPresent = present
+                detected = found
+                detectNote = context.getString(R.string.live_detect_done, present.size, found.size)
+                val pick = found.keys.firstOrNull { Diagnostics.ENGINE in c.addressesByModule[it].orEmpty() }
+                    ?: found.keys.firstOrNull()
+                if (pick != null) {
+                    settings.catalogueModule = pick
+                    settings.catalogueVariant = found.getValue(pick)
+                    answered = profiles.answered(profileVin, addressFor(pick))
+                    widths = profiles.widths(profileVin, addressFor(pick))
+                }
+            }
+        } finally {
+            detecting = false
+            detectDone = 0
+        }
+    }
+
+    fun rebuildNow() {
         busy = true
         presetNote = null
         val linked = Session.state == Session.State.CHANNEL_OPEN
-        thread {
+        run {
             // Guarded: asking the car what it supports is a socket
             // conversation, and a link that goes mid-question must end the
             // rebuild, not the app. With no link nothing in here touches the
@@ -468,6 +556,47 @@ fun LiveScreen(
         }
     }
 
+    fun rebuild() {
+        busy = true
+        thread { rebuildNow() }
+    }
+
+    /**
+     * Scan from nothing on a UDS catalogue: find the modules when none is
+     * chosen, ask the engine what it has when that was never asked, then
+     * build the list. Select the plugin, press Scan, start.
+     */
+    fun scan() {
+        val c = catalogue
+        val linked = Session.state == Session.State.CHANNEL_OPEN
+        if (c == null || !c.uds || !linked) {
+            rebuild()
+            return
+        }
+        busy = true
+        thread {
+            try {
+                // Also when the module on screen is an engine that is not this
+                // one: the engine named itself (F19E) and none of the chosen
+                // module's variants carries that name, which is what picking
+                // DME modules one by one until something answered looks like.
+                val module = settings.catalogueModule
+                val odx = Session.vehicle?.odx
+                val wrongEngine = odx != null &&
+                    Diagnostics.ENGINE in c.addressesByModule[module].orEmpty() &&
+                    c.variantForOdx(module, odx) == null
+                if (module.isEmpty() || module !in c.namedModules || wrongEngine) {
+                    settings.catalogueModule = ""
+                    settings.catalogueVariant = ""
+                    detectNow()
+                }
+                if (settings.catalogueModule.isNotEmpty() && answered == null) profileNow()
+            } finally {
+                rebuildNow()
+            }
+        }
+    }
+
     /** Throw away the list and the selection: the module they described changed. */
     fun forget() {
         selected.clear()
@@ -490,7 +619,11 @@ fun LiveScreen(
 
     fun start() {
         monitor.reset()
-        val chosen = rows.filter { it.key in selected.keys }
+        // In the group's order when there is one: on a UDS module the order
+        // decides which identifiers share a `22` of eight, so a group that
+        // puts a setpoint beside its actual value gets them read together.
+        val rank = appliedOrder.withIndex().associate { (i, k) -> k to i }
+        val chosen = rows.filter { it.key in selected.keys }.sortedBy { rank[it.key] ?: Int.MAX_VALUE }
         val plan = streamPlan
         if (streaming && plan != null && !plan.isEmpty) {
             monitor.startStream(plan, record, "live", settings.streamDwellMs.toLong())
@@ -513,7 +646,7 @@ fun LiveScreen(
             rows.map { item ->
                 val id = when (item) {
                     is Item.FromCatalogue -> item.parameter.identifierText
-                    is Item.Standard -> String.format(Locale.ROOT, "PID %02X", item.pid.id)
+                    is Item.Standard -> item.pid.identifier
                 }
                 Telemetry.Row(item.key, item.name, id, item.unit)
             },
@@ -535,7 +668,7 @@ fun LiveScreen(
             byKey[name]?.key ?: rows.firstOrNull { item ->
                 val id = when (item) {
                     is Item.FromCatalogue -> item.parameter.identifierText
-                    is Item.Standard -> String.format(Locale.ROOT, "PID %02X", item.pid.id)
+                    is Item.Standard -> item.pid.identifier
                 }
                 id.equals(name, ignoreCase = true)
             }?.key
@@ -594,7 +727,7 @@ fun LiveScreen(
             canScan = !busy && !monitor.isRunning &&
                 (Session.state == Session.State.CHANNEL_OPEN || answered != null),
             hasRows = rows.isNotEmpty(),
-            onScan = { rebuild() },
+            onScan = { scan() },
             onStart = { start() },
             onStop = { monitor.stop() },
             onSetup = { showSetup = true },
@@ -697,11 +830,51 @@ fun LiveScreen(
                         // a dozen readable names, and the ones this car answered on
                         // come first.
                         val present = Session.modulesPresent
-                        val modules = remember(c, present) {
-                            c.namedModules.sortedWith(
-                                compareByDescending<String> { name ->
-                                    c.addressesByModule[name].orEmpty().any { it in present }
-                                }.thenBy { it }
+                        // The model first, where the catalogue names models:
+                        // PIWIS is 3 000 modules across fourteen ranges, and
+                        // the Cayenne 92A alone is fifty-one of them.
+                        if (c.models.isNotEmpty()) {
+                            val allModels = stringResource(R.string.live_model_all)
+                            Combo(
+                                label = stringResource(R.string.live_model),
+                                value = settings.catalogueModel.takeIf { it in c.models }.orEmpty(),
+                                options = listOf("") + c.models,
+                                render = { if (it.isEmpty()) allModels else it },
+                                onSelect = {
+                                    settings.catalogueModel = it
+                                    if (it.isNotEmpty() && c.modelOf(settings.catalogueModule) != it) {
+                                        settings.catalogueModule = ""
+                                        settings.catalogueVariant = ""
+                                        forget()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (c.uds) {
+                            OutlinedButton(
+                                enabled = !detecting && !probing && !busy && !monitor.isRunning &&
+                                    Session.state == Session.State.CHANNEL_OPEN,
+                                onClick = { thread { detectNow(); if (settings.catalogueModule.isNotEmpty()) forget() } },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    if (detecting) {
+                                        stringResource(R.string.live_detect_busy, detectDone + 1, detectTotal)
+                                    } else {
+                                        stringResource(R.string.live_detect)
+                                    }
+                                )
+                            }
+                            Hint(detectNote ?: stringResource(R.string.live_detect_hint))
+                        }
+                        val model = settings.catalogueModel.takeIf { it in c.models }.orEmpty()
+                        val modules = remember(c, present, model, detected) {
+                            c.namedModules.filter { model.isEmpty() || c.modelOf(it) == model }.sortedWith(
+                                compareByDescending<String> { it in detected }
+                                    .thenByDescending { name ->
+                                        c.addressesByModule[name].orEmpty().any { it in present }
+                                    }.thenBy { it }
                             )
                         }
                         if (modules.isNotEmpty()) {
@@ -711,13 +884,14 @@ fun LiveScreen(
                                 value = settings.catalogueModule.takeIf { it in modules }.orEmpty(),
                                 options = modules,
                                 render = { name ->
-                                    val onThisCar =
+                                    val onThisCar = name in detected ||
                                         c.addressesByModule[name].orEmpty().any { it in present }
-                                    name + (if (onThisCar) "  $here" else "")
+                                    (if (model.isEmpty()) name else c.shortName(name)) +
+                                        (if (onThisCar) "  $here" else "")
                                 },
                                 onSelect = {
                                     settings.catalogueModule = it
-                                    settings.catalogueVariant = ""
+                                    settings.catalogueVariant = detected[it].orEmpty()
                                     forget()
                                 },
                                 modifier = Modifier.fillMaxWidth(),
@@ -856,7 +1030,7 @@ fun LiveScreen(
                     // the list is not a conversation; reading values is.
                     enabled = !busy && !monitor.isRunning &&
                         (Session.state == Session.State.CHANNEL_OPEN || answered != null),
-                    onClick = { rebuild() },
+                    onClick = { scan() },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -1588,11 +1762,11 @@ private sealed class Item {
     open val controlStatus: Boolean get() = false
 
     class Standard(val pid: com.varuna.opendash.obd.Pid) : Item() {
-        override val key = "obd:" + pid.id
+        override val key = pid.key
         override val name = pid.name
         override val unit = pid.unit
         override val certain = true
-        override val identifier = String.format(Locale.ROOT, "PID %02X", pid.id)
+        override val identifier = pid.identifier
     }
 
     class FromCatalogue(
