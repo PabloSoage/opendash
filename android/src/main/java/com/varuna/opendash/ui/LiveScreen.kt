@@ -33,6 +33,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -719,7 +720,9 @@ fun LiveScreen(
     // ── the screen: a header, and one thing under it ──────────────────────
     Column(modifier = Modifier.fillMaxSize()) {
         LiveHeader(
-            module = settings.catalogueModule,
+            // Only a module of the catalogue on screen: the choice is kept
+            // per catalogue, and with none loaded there is none.
+            module = settings.catalogueModule.takeIf { catalogue?.namedModules?.contains(it) == true }.orEmpty(),
             selectedCount = selected.size,
             totalCount = rows.size,
             appliedPreset = appliedPreset,
@@ -812,7 +815,7 @@ fun LiveScreen(
                         FilterChip(
                             selected = catalogue == null,
                             enabled = !monitor.isRunning,
-                            onClick = { catalogue = null; forget() },
+                            onClick = { settings.switchCatalogue(catalogue?.brand, null); catalogue = null; forget() },
                             label = { Text(stringResource(R.string.live_catalogue_off)) },
                         )
                         installed.forEach { brand ->
@@ -820,6 +823,7 @@ fun LiveScreen(
                                 selected = catalogue?.brand == brand,
                                 enabled = !monitor.isRunning,
                                 onClick = {
+                                    settings.switchCatalogue(catalogue?.brand, brand)
                                     catalogue = plugins.load(brand, settings.catalogueLanguage)
                                     forget()
                                 },
@@ -885,11 +889,18 @@ fun LiveScreen(
                         }
                         if (modules.isNotEmpty()) {
                             val here = stringResource(R.string.live_module_here)
+                            val noModule = stringResource(
+                                if (c.uds) R.string.live_module_auto else R.string.live_module_none,
+                            )
                             Combo(
                                 label = stringResource(R.string.live_module),
                                 value = settings.catalogueModule.takeIf { it in modules }.orEmpty(),
-                                options = modules,
+                                // Empty first: on a UDS catalogue that is "let
+                                // Scan find it", which is what Scan now does with
+                                // no module chosen.
+                                options = listOf("") + modules,
                                 render = { name ->
+                                    if (name.isEmpty()) return@Combo noModule
                                     val onThisCar = name in detected ||
                                         c.addressesByModule[name].orEmpty().any { it in present }
                                     (if (model.isEmpty()) name else c.shortName(name)) +
@@ -1241,49 +1252,53 @@ fun LiveScreen(
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     if (presetNames.isEmpty()) Hint(stringResource(R.string.live_presets_empty))
-                    for (name in presetNames) {
+                    // One group a row, its whole name on as many lines as it
+                    // needs: "A17DTJ …" cut off after a word told nobody which
+                    // of the Astra's groups it was until it had been applied.
+                    for ((i, name) in presetNames.withIndex()) {
+                        if (i > 0) HorizontalDivider()
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                        // Replaces the selection rather than adding
+                                        // to it: a preset is what you meant to
+                                        // watch, not an addition to whatever was
+                                        // left ticked from last time. Rows the
+                                        // catalogue no longer has are dropped.
+                                        val keys = matchPresetKeys(
+                                            presets.load(settings.catalogueModule, name), rows,
+                                        )
+                                        val present = rows.map { it.key }.toSet()
+                                        selected.clear()
+                                        for (k in keys) if (k in present) selected[k] = Unit
+                                        // Said out loud, because the quiet version
+                                        // of this is a group that selects nothing:
+                                        // a profile written against one variant
+                                        // names rows another variant does not have,
+                                        // and silence looks like a broken button.
+                                        presetNote = context.getString(
+                                            R.string.live_preset_applied, selected.size, keys.size,
+                                        )
+                                        appliedPreset = name
+                                        appliedOrder = keys
+                                        alwaysOn = presets.always(settings.catalogueModule, name)
+                                        showPresets = false
+                                }
+                                .padding(vertical = 10.dp),
                         ) {
                             if (name == appliedPreset) {
                                 Icon(
                                     Icons.Filled.Check,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.tertiary,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(16.dp).padding(end = 4.dp),
                                 )
                             }
-                            TextButton(
-                                onClick = {
-                                    // Replaces the selection rather than adding
-                                    // to it: a preset is what you meant to
-                                    // watch, not an addition to whatever was
-                                    // left ticked from last time. Rows the
-                                    // catalogue no longer has are dropped.
-                                    val keys = matchPresetKeys(
-                                        presets.load(settings.catalogueModule, name), rows,
-                                    )
-                                    val present = rows.map { it.key }.toSet()
-                                    selected.clear()
-                                    for (k in keys) if (k in present) selected[k] = Unit
-                                    // Said out loud, because the quiet version
-                                    // of this is a group that selects nothing:
-                                    // a profile written against one variant
-                                    // names rows another variant does not have,
-                                    // and silence looks like a broken button.
-                                    presetNote = context.getString(
-                                        R.string.live_preset_applied, selected.size, keys.size,
-                                    )
-                                    appliedPreset = name
-                                    appliedOrder = keys
-                                    alwaysOn = presets.always(settings.catalogueModule, name)
-                                    showPresets = false
-                                },
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                            Text(name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                        }
+                        Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                             TextButton(onClick = {
                                 val text = presets.export(settings.catalogueModule, name)
                                 val clip =

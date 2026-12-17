@@ -151,6 +151,28 @@ class Settings(val context: Context) {
     var catalogueModel: String by pref(KEY_MODEL, prefs.getString(KEY_MODEL, null) ?: "") { it }
 
     /**
+     * Keep the module, variant and model chosen for [brand], and bring back
+     * what was chosen for [next]. One set of choices for every catalogue meant
+     * the Cayenne's engine, picked in PIWIS, was still "the module" when the
+     * Opel catalogue was opened, which has no such module: nothing listed, no
+     * "Ask this car", and the Porsche's name over an Opel screen.
+     */
+    fun switchCatalogue(brand: String?, next: String?) {
+        if (brand != null) {
+            prefs.edit()
+                .putString("sel|$brand|module", catalogueModule)
+                .putString("sel|$brand|variant", catalogueVariant)
+                .putString("sel|$brand|model", catalogueModel)
+                .apply()
+        }
+        if (next != null && brand != next) {
+            catalogueModule = prefs.getString("sel|$next|module", null) ?: ""
+            catalogueVariant = prefs.getString("sel|$next|variant", null) ?: ""
+            catalogueModel = prefs.getString("sel|$next|model", null) ?: ""
+        }
+    }
+
+    /**
      * Whether a selection larger than one round of packets is rotated through
      * the module's fast configuration, or spilled into the polled overflow.
      *

@@ -93,6 +93,8 @@
     <string name="live_catalogue_off">Standard OBD-II names</string>
     <string name="live_module">Module</string>
     <string name="live_module_here">· on this car</string>
+    <string name="live_module_auto">Automatic (Scan finds it)</string>
+    <string name="live_module_none">None</string>
     <string name="live_module_hint">Pick a module. The catalogue covers every one the marque fits; the ones marked are the ones this car answered on, which needs a module sweep on the identification screen first.</string>
     <string name="live_model">Model</string>
     <string name="live_model_all">All models</string>

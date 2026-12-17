@@ -89,6 +89,8 @@
     <string name="live_catalogue_off">Nombres OBD-II estándar</string>
     <string name="live_module">Módulo</string>
     <string name="live_module_here">· en este coche</string>
+    <string name="live_module_auto">Automático (lo busca Escanear)</string>
+    <string name="live_module_none">Ninguno</string>
     <string name="live_module_hint">Elige un módulo. El catálogo trae todos los que monta la marca; los marcados son los que han contestado en este coche, para lo cual hay que barrer módulos antes en la pantalla de identificación.</string>
     <string name="live_model">Modelo</string>
     <string name="live_model_all">Todos los modelos</string>
