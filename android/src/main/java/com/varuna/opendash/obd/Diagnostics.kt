@@ -290,17 +290,81 @@ class Diagnostics(private val sm3: Sm3Client) {
         }
     }
 
+    /**
+     * Ask, and ask again when the answer is visibly lost.
+     *
+     * The Cayenne's recordings of 17 December are what this is for. Ten
+     * minutes of one parameter at a time never went quiet; any selection that
+     * needed a segmented answer -- a mode 01 of six PIDs, a `22` of eight
+     * identifiers -- went silent for **1.6 s** 30-odd times and for **5.3 s**
+     * 54 times in 35 minutes, and later in the drive every few seconds. Those
+     * are exactly this function's 1.5 s timeout and the 5 s it allows after a
+     * `7F 22 78`: an answer had started (or been announced) and the rest of it
+     * never came -- a flow control too late for the module or a consecutive
+     * frame lost between the bus, the adapter and the phone -- and the request
+     * then waited out its whole deadline for frames that were not coming.
+     *
+     * A stall is plain to see long before that. A module sends its
+     * consecutive frames back to back once cleared, so a reassembly that has
+     * heard nothing for [STALL_MS], or whose frames skip a sequence number,
+     * is dead; so is a request that heard nothing at all within [SILENT_MS]
+     * when it was allowed long enough to be worth asking again. Each of
+     * those sends the same request again, up to [RESENDS] times, inside the
+     * caller's own deadline (stretched by P2* only after a `78`, as before).
+     * Only reads go through here, so asking twice is harmless; and an answer
+     * that does arrive twice is the next request's to ignore, which the
+     * callers do by checking what was echoed.
+     */
     private fun exchange(txId: Int, payload: ByteArray, timeoutMs: Long, rxId: Int): ByteArray? {
+        val start = System.currentTimeMillis()
+        var deadline = start + timeoutMs
+        var resends = 0
+        while (true) {
+            when (val r = attempt(txId, payload, deadline, rxId, timeoutMs >= SILENT_RETRY_FROM_MS)) {
+                is Attempt.Answer -> return r.bytes
+                is Attempt.Stalled -> {
+                    stalls++
+                    if (resends >= RESENDS) return null
+                    // The new asking gets the time the first one had: a short
+                    // read that stalled near its end would otherwise have no
+                    // room left to be asked again.
+                    deadline = maxOf(r.deadline, System.currentTimeMillis() + timeoutMs)
+                    resends++
+                    resent++
+                }
+                Attempt.TimedOut -> return null
+            }
+        }
+    }
+
+    /** How many answers stalled, and how many requests went out again, this session. */
+    @Volatile var stalls = 0
+        private set
+    @Volatile var resent = 0
+        private set
+
+    private sealed class Attempt {
+        class Answer(val bytes: ByteArray) : Attempt()
+        /** Lost on the way; [deadline] is what it had grown to, P2* included. */
+        class Stalled(val deadline: Long) : Attempt()
+        object TimedOut : Attempt()
+    }
+
+    private fun attempt(txId: Int, payload: ByteArray, until: Long, rxId: Int, retrySilence: Boolean): Attempt {
         isotp.reset()
         spill(sm3.drain())
         if (payload.size <= SINGLE_FRAME_BYTES) {
             sm3.send(txId, payload)
         } else if (!sendSegmented(txId, payload, rxId)) {
-            return null
+            return Attempt.TimedOut
         }
 
-        var deadline = System.currentTimeMillis() + timeoutMs
+        var deadline = until
+        val sentAt = System.currentTimeMillis()
+        var heard = false
+        var lastFrame = sentAt
         var flowControlSent = false
+        var pending = false
         var answering = NONE
         var nextPoll = System.currentTimeMillis() + POLL_EVERY_MS
         // [ANY] means any address a module can answer on — not any frame that
@@ -336,8 +400,11 @@ class Diagnostics(private val sm3: Sm3Client) {
                 // Without this a functional request can interleave two modules'
                 // frames into one reassembly and hand back a spliced answer.
                 if (answering == NONE) answering = frame.id else if (frame.id != answering) continue
+                heard = true
+                lastFrame = System.currentTimeMillis()
                 val pci = (frame.data.getOrNull(0)?.toInt() ?: 0) and 0xf0
                 val done = isotp.push(frame.id, frame.data)
+                if (isotp.takeBroken()) return Attempt.Stalled(deadline)
                 // `7F <service> 78`: the module has the request and needs longer
                 // than P2 (50 ms on the Cayenne's engine) to answer it. The
                 // answer follows, within P2* (5 s). Taken as the answer, it made
@@ -347,14 +414,23 @@ class Diagnostics(private val sm3: Sm3Client) {
                 if (done != null && isPending(done)) {
                     isotp.reset()
                     flowControlSent = false
+                    pending = true
                     deadline = maxOf(deadline, System.currentTimeMillis() + PENDING_MS)
+                    continue
+                }
+                if (done != null && !answers(payload, done)) {
+                    // An answer to an earlier asking of something else, arriving
+                    // late. Not this request's, and taking it would put one
+                    // parameter's bytes under another's name.
+                    isotp.reset()
+                    flowControlSent = false
                     continue
                 }
                 if (done != null) {
                     // What arrived after the answer in the same drain is not
                     // this request's, and it may well be the stream's.
                     spill(frames, index + 1)
-                    return done
+                    return Attempt.Answer(done)
                 }
                 // A multi-frame answer stalls until the tester says go ahead.
                 // And "go ahead" is addressed to the module that is answering,
@@ -369,10 +445,37 @@ class Diagnostics(private val sm3: Sm3Client) {
                 if (pci == 0x10 && !flowControlSent) {
                     sm3.sendFrame(requestIdFor(frame.id, txId), IsoTp.FLOW_CONTROL)
                     flowControlSent = true
+                    // The flow control's own round trip through the adapter
+                    // is not the module's silence.
+                    lastFrame = System.currentTimeMillis()
                 }
             }
+            val now = System.currentTimeMillis()
+            if (isotp.inProgress() && now - lastFrame >= STALL_MS) return Attempt.Stalled(deadline)
+            if (retrySilence && !heard && now - sentAt >= SILENT_MS) return Attempt.Stalled(deadline)
+            // Announced and then nothing: the answer itself was what got lost.
+            if (pending && now - lastFrame >= PENDING_SILENT_MS) return Attempt.Stalled(deadline)
         }
-        return null
+        return Attempt.TimedOut
+    }
+
+    /**
+     * Whether [answer] can be the answer to [request]: for the two services a
+     * live screen repeats, the same service and something it asked for.
+     */
+    private fun answers(request: ByteArray, answer: ByteArray): Boolean {
+        val sid = request[0].toInt() and 0xff
+        if (sid != 0x22 && sid != 0x01) return true
+        val first = answer[0].toInt() and 0xff
+        if (first == 0x7F) return answer.size >= 2 && (answer[1].toInt() and 0xff) == sid
+        if (first != sid + 0x40 || answer.size < 2) return false
+        return if (sid == 0x01) {
+            (1 until request.size).any { request[it] == answer[1] }
+        } else {
+            answer.size >= 3 && (1 until request.size - 1 step 2).any {
+                request[it] == answer[1] && request[it + 1] == answer[2]
+            }
+        }
     }
 
     /**
@@ -1045,6 +1148,35 @@ class Diagnostics(private val sm3: Sm3Client) {
 
         /** What one ISO-TP single frame carries. */
         const val SINGLE_FRAME_BYTES = 7
+
+        /**
+         * A half-received answer silent this long is lost. A module sends its
+         * consecutive frames back to back (separation 0 in our flow control),
+         * so even with the adapter and the Wi-Fi in the way the gap between
+         * them is tens of milliseconds, never a quarter of a second.
+         */
+        const val STALL_MS = 250L
+
+        /**
+         * A request that has heard nothing at all this long goes out again --
+         * when its caller allowed at least [SILENT_RETRY_FROM_MS], which the
+         * live reads do (mode 01 1.5 s, eight identifiers 0.84 s) and the
+         * sweeps of addresses and identifiers, mostly misses, do not. The
+         * engine answers a mode 01 in 10–18 ms and announces a slow `22` within
+         * its 50 ms P2; 600 ms is that plus any Wi-Fi hiccup worth waiting for.
+         */
+        const val SILENT_MS = 600L
+        const val SILENT_RETRY_FROM_MS = 800L
+
+        /**
+         * After a `7F xx 78`, silence this long means the answer was lost
+         * rather than slow: eight identifiers take this engine ~95 ms, and a
+         * module that needs longer says `78` again.
+         */
+        const val PENDING_SILENT_MS = 1200L
+
+        /** How many times one request may go out again. */
+        const val RESENDS = 2
 
         /** How long to wait to be cleared to send the rest of a long request. */
         private const val FLOW_CONTROL_MS = 1000L

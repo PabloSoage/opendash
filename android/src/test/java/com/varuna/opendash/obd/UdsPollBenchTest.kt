@@ -113,8 +113,20 @@ class UdsPollBenchTest {
     private fun pollBatched(d: Diagnostics, targets: List<Monitor.Target>, ms: Long): Tally {
         val counts = HashMap<String, Int>()
         val last = HashMap<String, Double>()
+        // The longest the whole recording went without a value, which is what
+        // the car's recordings of 17 December showed going wrong: 1.6 s and
+        // 5.3 s holes whenever an answer needed more than one frame.
+        var lastValue = System.currentTimeMillis()
+        var longest = 0L
+        var holes = 0
         val record: (Monitor.Target, Double?) -> Unit = { t, v ->
-            if (v != null) { counts.merge(t.key, 1, Int::plus); last[t.key] = v }
+            if (v != null) {
+                counts.merge(t.key, 1, Int::plus); last[t.key] = v
+                val now = System.currentTimeMillis()
+                if (now - lastValue > 1500) holes++
+                longest = maxOf(longest, now - lastValue)
+                lastValue = now
+            }
         }
         val batched = targets.filter { it.batchPid != null }
         val byDid = targets.filter { it.did != null }
@@ -137,8 +149,13 @@ class UdsPollBenchTest {
             if (byDid.isNotEmpty()) poll.lap(byDid, { true }, record)
             if (lap <= trace) println("  lap $lap 22: ${System.currentTimeMillis() - t0} ms, ${poll.measured} widths known")
         }
+        println("silences: longest $longest ms, $holes over 1.5 s; answers stalled ${counter(d, "getStalls")}, requests sent again ${counter(d, "getResent")}")
         return Tally(System.currentTimeMillis() - start, counts, last)
     }
+
+    /** A counter of [Diagnostics], or "-" on a build that does not keep it. */
+    private fun counter(d: Diagnostics, getter: String): String =
+        runCatching { d.javaClass.getMethod(getter).invoke(d).toString() }.getOrDefault("-")
 
     private fun pollSingly(targets: List<Monitor.Target>, ms: Long): Tally {
         val counts = HashMap<String, Int>()

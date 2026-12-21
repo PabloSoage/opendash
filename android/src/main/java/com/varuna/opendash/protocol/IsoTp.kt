@@ -22,7 +22,18 @@ class IsoTp {
 
     private class Pending(val expected: Int) {
         val parts = ByteArrayOutputStream()
+
+        /** Sequence number the next consecutive frame must carry, 1..15 then 0. */
+        var next = 1
     }
+
+    /**
+     * A message whose consecutive frames came out of order since the last
+     * [takeBroken], by sender. One frame lost on the way leaves a reassembly
+     * that can never complete -- or worse, completes a frame later with every
+     * byte after the hole shifted -- so it is dropped and reported instead.
+     */
+    private val broken = HashSet<Int>()
 
     private val open = HashMap<Int, Pending>()
 
@@ -44,6 +55,12 @@ class IsoTp {
             }
             2 -> {
                 val p = open[id] ?: return null
+                if ((frame[0].toInt() and 0x0f) != p.next) {
+                    open.remove(id)
+                    broken.add(id)
+                    return null
+                }
+                p.next = (p.next + 1) and 0x0f
                 p.parts.write(frame, 1, frame.size - 1)
                 if (p.parts.size() >= p.expected) {
                     open.remove(id)
@@ -56,7 +73,20 @@ class IsoTp {
         }
     }
 
-    fun reset() = open.clear()
+    fun reset() {
+        open.clear()
+        broken.clear()
+    }
+
+    /** Whether a message is half received, waiting for consecutive frames. */
+    fun inProgress(): Boolean = open.isNotEmpty()
+
+    /** Whether a message broke since the last call; clears the mark. */
+    fun takeBroken(): Boolean {
+        val any = broken.isNotEmpty()
+        broken.clear()
+        return any
+    }
 
     companion object {
         /** Clear to send, no block limit, no separation time. */
