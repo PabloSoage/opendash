@@ -5,6 +5,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -165,6 +166,39 @@ class Sm3Client(
                 exchangeLocked(Recorded.opening[6], STEP_TIMEOUT_MS) != null
         }
     }
+
+    /**
+     * Let answers on [ids] through as well.
+     *
+     * The fixed set covers the engine and the GM range. A module behind the
+     * VW gateway answers on its request + 0x6A (the Cayenne's PCM: 0x773 asks,
+     * 0x7DD answers), and PSA, Hyundai/Kia and Mitsubishi modules answer on
+     * addresses of their own. Without this their answers were thrown away,
+     * twice over: by [worthKeeping] and by the adapter's own filters.
+     *
+     * So the addresses a request waits for are added here before it is sent,
+     * and if one of them falls outside the adapter's filters while the channel
+     * is narrowed, the channel is widened back to the one that passes
+     * everything: the last channel message of the opening and its two state
+     * reads, which is exactly where [openChannel] without narrowing leaves it.
+     */
+    fun listen(ids: Collection<Int>) = lock.withLock {
+        val fresh = ids.filter { !keepsFixed(it) && listening.add(it) }
+        if (fresh.isNotEmpty() && narrowed && output != null) {
+            val n = Recorded.opening.size
+            if ((n - 3 until n).all { exchangeLocked(Recorded.opening[it], STEP_TIMEOUT_MS) != null }) {
+                narrowed = false
+                onWidened?.invoke()
+            }
+        }
+    }
+
+    /** Called when [listen] widens the channel, so a screen can stop saying "filtered". */
+    @Volatile
+    var onWidened: (() -> Unit)? = null
+
+    /** Answers outside the fixed set that some request has waited for. */
+    private val listening: MutableSet<Int> = ConcurrentHashMap.newKeySet()
 
     /** Whether the bus is filtered, so a screen can say which it is looking at. */
     @Volatile
@@ -489,8 +523,7 @@ class Sm3Client(
      * The four that matter are answers on 0x7E8..0x7EF and 0x640..0x65F, and
      * emitted packets on 0x5E8 and 0x540..0x55F.
      */
-    private fun worthKeeping(id: Int): Boolean =
-        id in 0x7E8..0x7EF || id in 0x640..0x65F || id == 0x5E8 || id in 0x540..0x55F
+    private fun worthKeeping(id: Int): Boolean = keepsFixed(id) || id in listening
 
     /**
      * Hand over every frame instead, for a tool that wants to watch the bus.
@@ -612,3 +645,11 @@ class Sm3Client(
         private const val RECONNECT_TO_RELEASE_MS = 1500
     }
 }
+
+/**
+ * The addresses the narrowed channel's filters pass, and so the ones kept
+ * without anybody asking: answers on 0x7E8..0x7EF and 0x640..0x65F, emitted
+ * packets on 0x5E8 and 0x540..0x55F (see [Recorded.filteredChannel]).
+ */
+internal fun keepsFixed(id: Int): Boolean =
+    id in 0x7E8..0x7EF || id in 0x640..0x65F || id == 0x5E8 || id in 0x540..0x55F

@@ -352,6 +352,7 @@ class Diagnostics(private val sm3: Sm3Client) {
 
     private fun attempt(txId: Int, payload: ByteArray, until: Long, rxId: Int, retrySilence: Boolean): Attempt {
         isotp.reset()
+        sm3.listen(answersFor(txId, rxId))
         spill(sm3.drain())
         if (payload.size <= SINGLE_FRAME_BYTES) {
             sm3.send(txId, payload)
@@ -1281,6 +1282,13 @@ class Diagnostics(private val sm3: Sm3Client) {
 
         /** Either request + 8 or request + 0x6A, whichever the module uses. */
         const val PAIRED = -3
+
+        /** The addresses an answer to [txId] may arrive on; empty for "any". */
+        fun answersFor(txId: Int, rxId: Int): List<Int> = when {
+            rxId == PAIRED -> listOf(txId + 8, txId + 0x6A)
+            rxId >= 0 -> listOf(rxId)
+            else -> emptyList()
+        }
 
         /** How long a module that answered "pending" (NRC 0x78) is waited for: P2*. */
         const val PENDING_MS = 5000L

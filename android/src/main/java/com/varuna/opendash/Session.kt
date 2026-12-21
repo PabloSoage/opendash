@@ -130,6 +130,7 @@ object Session {
     fun openChannel(): Boolean {
         if (state == State.DISCONNECTED && !connect()) return false
         return try {
+            sm3.onWidened = { busNarrowed = false }
             sm3.openChannel()
             busNarrowed = sm3.narrowed
             state = State.CHANNEL_OPEN
