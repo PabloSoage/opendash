@@ -144,7 +144,7 @@ class PluginRepository(context: Context) {
                 // Definitions that pack many values in an answer, and what the
                 // fault codes mean. `dtc.tsv` is not asked for any more: it has
                 // no texts, nothing read it, and Mitsubishi's was 34 MB.
-                EcuPack.FITTED, FaultTexts.FILE,
+                EcuPack.FITTED, EcuPack.KLINE, FaultTexts.FILE,
             ).plus(EcuPack.files(suffix)).distinct()
 
             val fetched = HashMap(fetchAll(source, brand, required + optional, onProgress))

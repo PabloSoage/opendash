@@ -15,11 +15,14 @@ import java.util.zip.GZIPInputStream
  * same with `21 <id>`. Of Hyundai's 87 735 live values the old format could
  * hold 22, which is why that catalogue looked empty.
  *
- * Three files, written by the catalogue's own tools:
+ * These files, written by the catalogue's own tools:
  *
  *  - `ecus.tsv.gz`: one line per ECU definition, with its CAN pair and where
  *    its blocks are in the pack;
  *  - `fitted.tsv.gz`: which definition each vehicle has;
+ *  - `kline.tsv.gz`: as `ecus.tsv.gz`, for the modules on a K-line, with the
+ *    request for their faults as one more column. Apart because a version of
+ *    this app that does not know K-lines would ask them on CAN;
  *  - `ecus.pack`: gzip members one after another. Only the member of the ECU
  *    on screen is ever read, so a marque of 46 000 definitions costs no more
  *    to open than one of ten.
@@ -29,7 +32,11 @@ class EcuPack private constructor(private val file: File, val ecus: Map<String, 
     class Ecu(
         val id: String,
         val name: String,
-        /** Where it is asked and where it answers. Neither follows from the other. */
+        /**
+         * Where it is asked and where it answers. Neither follows from the
+         * other. On a K-line, the module and the way to wake it: see
+         * [com.varuna.opendash.protocol.KLine].
+         */
         val tx: Int,
         val rx: Int,
         internal val valuesAt: Long,
@@ -38,6 +45,8 @@ class EcuPack private constructor(private val file: File, val ecus: Map<String, 
         internal val faultsLength: Int,
         val values: Int,
         val faults: Int,
+        /** How it is asked for its faults, where the catalogue says: K-line modules. */
+        val faultRequest: ByteArray? = null,
     )
 
     class Fitted(val model: String, val module: String, val variant: String, val ecu: String)
@@ -78,17 +87,22 @@ class EcuPack private constructor(private val file: File, val ecus: Map<String, 
         /** The files of a pack for [suffix] ("" or ".es"), to be downloaded together. */
         fun files(suffix: String) = listOf("ecus$suffix.tsv.gz", "ecus$suffix.pack")
         const val FITTED = "fitted.tsv.gz"
+        const val KLINE = "kline.tsv.gz"
 
         fun open(directory: File, suffix: String = ""): EcuPack? {
             val (index, pack) = files(suffix).map { File(directory, it) }.takeIf { f -> f.all { it.isFile } }
                 ?: files("").map { File(directory, it) }.takeIf { f -> f.all { it.isFile } }
                 ?: return null
             val ecus = LinkedHashMap<String, Ecu>()
-            rows(index) { c ->
+            // The K-line ones have English names only, and their blocks are in
+            // the English pack: a translated one goes without them.
+            val kline = File(directory, KLINE).takeIf { it.isFile && pack.name == files("")[1] }
+            for (list in listOfNotNull(index, kline)) rows(list) { c ->
                 if (c.size >= 10) {
                     ecus[c[0]] = Ecu(
                         c[0], c[1].intern(), c[2].toInt(16), c[3].toInt(16), c[4].toLong(), c[5].toInt(),
                         c[6].toLong(), c[7].toInt(), c[8].toInt(), c[9].toInt(),
+                        c.getOrNull(10)?.takeIf { it.isNotEmpty() }?.let { hex(it) },
                     )
                 }
             }

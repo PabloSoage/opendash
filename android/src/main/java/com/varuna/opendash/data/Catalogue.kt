@@ -1,5 +1,6 @@
 package com.varuna.opendash.data
 
+import com.varuna.opendash.protocol.KLine
 import java.io.File
 
 /**
@@ -457,6 +458,13 @@ class Catalogue(
     val answerIds: Map<Int, Set<Int>> =
         pack?.ecus?.values.orEmpty().groupBy { it.tx }.mapValues { (_, e) -> e.map { it.rx }.toSet() }
 
+    /** How its K-line modules are asked for their faults, the commonest way first. */
+    val faultRequests: Map<Int, List<ByteArray>> =
+        pack?.ecus?.values.orEmpty().filter { it.faultRequest != null }.groupBy { it.tx }.mapValues { (_, e) ->
+            e.groupBy { it.faultRequest!!.toList() }.entries.sortedByDescending { it.value.size }
+                .map { it.key.toByteArray() }
+        }
+
     /**
      * The widths the catalogue lists for each identifier among [parameters],
      * which is what splitting a batched `22` answer needs to go on before the
@@ -527,7 +535,7 @@ class Catalogue(
                 }
                 return Catalogue(
                     directory.name, emptyList(), owned,
-                    owned.map { Module(it.module, it.ecu!!.tx, "HS_CAN_500k") }.distinctBy { it.name to it.address },
+                    owned.map { Module(it.module, it.ecu!!.tx, if (KLine.isKLine(it.ecu.tx)) "K_LINE" else "HS_CAN_500k") }.distinctBy { it.name to it.address },
                     uds, pack,
                 )
             }

@@ -87,6 +87,13 @@ object FaultLists {
         return out
     }
 
+    /** `53 <count> (<code 2 bytes>)*`: KWP2000 without a status, so all that is known is stored. */
+    fun kwpPlain(r: ByteArray): List<Fault>? {
+        if (r.size < 2 || r.u(0) != 0x53) return null
+        return (2 until r.size - 1 step 2).map { (r.u(it) shl 8) or r.u(it + 1) }.filter { it != 0 }
+            .map { Fault(it shl 8, false, Fault.Kind.STORED) }
+    }
+
     /**
      * GMLAN `A9 81`: one frame a code, `81 <code 2> <type> <status>`, on the
      * address the module emits on, ended by a code of zero. Null when none

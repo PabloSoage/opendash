@@ -184,7 +184,9 @@ class Sm3Client(
      */
     fun listen(ids: Collection<Int>) = lock.withLock {
         val fresh = ids.filter { !keepsFixed(it) && listening.add(it) }
-        if (fresh.isNotEmpty() && narrowed && output != null) {
+        // On a K-line there is no CAN channel to widen: [toCanLocked] leaves
+        // it wide when it opens it again.
+        if (fresh.isNotEmpty() && narrowed && output != null && kline == null) {
             val n = Recorded.opening.size
             if ((n - 3 until n).all { exchangeLocked(Recorded.opening[it], STEP_TIMEOUT_MS) != null }) {
                 narrowed = false
@@ -207,6 +209,7 @@ class Sm3Client(
 
     /** Poll once; returns how many frames arrived. */
     fun poll(): Int = lock.withLock {
+        if (kline != null) return 0
         val before = stashed
         exchangeLocked(Recorded.read, STEP_TIMEOUT_MS)
         stashed - before
@@ -300,6 +303,7 @@ class Sm3Client(
 
     /** Put a request on the bus as a single frame. The h4 is computed, not guessed. */
     fun send(canId: Int, payload: ByteArray) = lock.withLock {
+        toCanLocked()
         exchangeLocked(H4.write(canId, payload), STEP_TIMEOUT_MS)
         Unit
     }
@@ -312,6 +316,7 @@ class Sm3Client(
      * over raw frames and answering a first frame is the tester's job.
      */
     fun sendFrame(canId: Int, frameBytes: ByteArray) = lock.withLock {
+        toCanLocked()
         exchangeLocked(H4.writeFrame(canId, frameBytes), STEP_TIMEOUT_MS)
         Unit
     }
@@ -367,10 +372,164 @@ class Sm3Client(
     private fun releaseLocked(): Boolean {
         if (output == null) return false
         return try {
+            if (kline != null) exchangeLocked(KLine.DISCONNECT, CLOSE_TIMEOUT_MS)
+            kline = null
             for (message in Recorded.closing) exchangeLocked(message, CLOSE_TIMEOUT_MS)
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    // ── K-line ────────────────────────────────────────────────────────────
+
+    /** A session with one module on a K-line. */
+    private class Talk(val module: Int, val link: KLine.Link, val iso9141: Boolean) {
+        var last = System.currentTimeMillis()
+    }
+
+    /**
+     * The module the channel is set up for, null while it is CAN. The adapter
+     * has one channel in this app, so talking to a K-line module takes it from
+     * CAN and the next CAN message takes it back.
+     */
+    @Volatile private var kline: Talk? = null
+
+    /** Whether the channel is on a K-line, where a CAN heartbeat has no business. */
+    val onKLine: Boolean get() = kline != null
+
+    /** How each module was woken last time, tried first the next. */
+    private val woken = HashMap<Int, KLine.Link>()
+
+    /** Whether [module] wakes up, in any of the ways of [links]. */
+    fun wakes(module: Int, links: List<KLine.Link>): Boolean = lock.withLock {
+        kline?.let { if (it.module == module && fresh(it)) return true }
+        startLocked(module, links, KLine.LOOK_MS)
+    }
+
+    /**
+     * Ask a K-line [module], waking it first if its session is not up, and
+     * return the answer from its service byte on. Null when nobody answers.
+     *
+     * A module drops its session after five seconds without a request, and
+     * says nothing about it. So one that has been quiet for [K_SESSION_MS] is
+     * woken again before being asked, and one that stops answering in the
+     * middle is woken once more. That also makes a heartbeat unnecessary.
+     */
+    fun askKLine(module: Int, links: List<KLine.Link>, request: ByteArray): ByteArray? = lock.withLock {
+        val open = kline?.takeIf { it.module == module && fresh(it) }
+        if (open != null) kAskLocked(open, request)?.let { return it }
+        if (!startLocked(module, links, KLine.ANSWER_MS)) return null
+        kline?.let { kAskLocked(it, request) }
+    }
+
+    private fun fresh(t: Talk) = System.currentTimeMillis() - t.last < K_SESSION_MS
+
+    private fun kAskLocked(talk: Talk, request: ByteArray): ByteArray? {
+        val deadline = System.currentTimeMillis() + K_PENDING_MS
+        var message = if (talk.iso9141) KLine.iso9141(request) else KLine.exchange(talk.module, talk.link, request)
+        var busy = 0
+        while (true) {
+            val reply = exchangeLocked(message, KLine.ANSWER_MS + K_SLACK_MS)
+            if (reply == null) {
+                // The adapter itself went quiet. Its answer may still come, and
+                // starting over is what keeps the next request from taking it.
+                talk.last = 0
+                return null
+            }
+            talk.last = System.currentTimeMillis()
+            if (reply.op != 0) {
+                // Told to wait and still nothing: go on listening until P2* is over.
+                if (reply.op == KLine.NOBODY && message.isMore(talk) && talk.last < deadline) continue
+                if (reply.op != KLine.NOBODY) lastFault = "the adapter answered ${reply.op} on the K-line"
+                return null
+            }
+            val r = KLine.service(reply.data) ?: return null
+            val sid = request[0].toInt() and 0xff
+            val said = r[0].toInt() and 0xff
+            if (said != sid + 0x40 && !(said == 0x7F && r.size >= 2 && (r[1].toInt() and 0xff) == sid)) return null
+            val code = if (r.size >= 3 && r[0] == 0x7F.toByte()) r[2].toInt() and 0xff else 0
+            if (talk.last < deadline && !talk.iso9141) {
+                if (code == 0x78) {
+                    message = KLine.exchange(talk.module, talk.link, null)
+                    continue
+                }
+                // Busy, repeat the request; or the routine is not complete.
+                if ((code == 0x21 || code == 0x23) && busy++ < K_BUSY) {
+                    Thread.sleep(if (code == 0x21) 100 else 300)
+                    message = KLine.exchange(talk.module, talk.link, request)
+                    continue
+                }
+            }
+            return r
+        }
+    }
+
+    private fun ByteArray.isMore(talk: Talk) = !talk.iso9141 && Frame.le16(this, 13) == 0x15
+
+    /** Set the channel up for [module] and wake it. */
+    private fun startLocked(module: Int, links: List<KLine.Link>, answerMs: Int): Boolean {
+        val known = woken[module]?.takeIf { it in links }
+        for (link in listOfNotNull(known) + links.filter { it != known }) {
+            if (!toKLineLocked(module, link)) return false
+            val reply = exchangeLocked(KLine.fastInit(module, link, answerMs), answerMs + K_SLACK_MS) ?: return false
+            val said = if (reply.op == 0) KLine.service(reply.data) else null
+            if (said != null && said[0] == 0xC1.toByte()) {
+                kline = Talk(module, link, iso9141 = false)
+                woken[module] = link
+                return true
+            }
+            if (link.functional && slowLocked(module, link)) return true
+        }
+        return false
+    }
+
+    /** The other way in, five baud, which only OBD needs here. */
+    private fun slowLocked(module: Int, link: KLine.Link): Boolean {
+        val reply = exchangeLocked(KLine.slowInit(module), K_SLOW_MS) ?: return false
+        if (reply.op != 0) return false
+        val kwp = KLine.speaksKwp(reply.data) ?: return false
+        kline = Talk(module, link, iso9141 = !kwp)
+        return true
+    }
+
+    private fun toKLineLocked(module: Int, link: KLine.Link): Boolean {
+        kline?.let { if (it.module == module && it.link == link) return true }
+        // Out of whatever it is in, the way the library leaves a channel.
+        exchangeLocked(if (kline == null) Recorded.closing[0] else KLine.DISCONNECT, STEP_TIMEOUT_MS)
+        kline = Talk(module, link, iso9141 = false).also { it.last = 0 }
+        for (message in listOf(
+            KLine.configure(module, link), Recorded.opening[5], Recorded.opening[6], KLine.CONNECT,
+        )) {
+            val reply = exchangeLocked(message, STEP_TIMEOUT_MS)
+            if (reply == null || reply.op != 0) {
+                lastFault = "the adapter would not set up a K-line on pin ${KLine.pinOf(module)}"
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * Back to CAN, by the end of the opening: channel, status, connect, filter.
+     * Narrowed again only if it was, and nothing outside has been asked for.
+     */
+    private fun toCanLocked() {
+        if (kline == null || output == null) return
+        exchangeLocked(KLine.DISCONNECT, STEP_TIMEOUT_MS)
+        kline = null
+        for (i in CAN_FROM until Recorded.opening.size) {
+            if (exchangeLocked(Recorded.opening[i], STEP_TIMEOUT_MS) == null) {
+                fail("the adapter stopped answering on the way back to CAN")
+                throw IOException(lastFault)
+            }
+        }
+        if (narrowed) {
+            narrowed = listening.isEmpty() &&
+                exchangeLocked(Recorded.filteredChannel, STEP_TIMEOUT_MS) != null &&
+                exchangeLocked(Recorded.opening[5], STEP_TIMEOUT_MS) != null &&
+                exchangeLocked(Recorded.opening[6], STEP_TIMEOUT_MS) != null
+            if (!narrowed) onWidened?.invoke()
         }
     }
 
@@ -388,6 +547,7 @@ class Sm3Client(
         input = null
         output = null
         used = 0
+        kline = null
         received.clear()
     }
 
@@ -642,6 +802,22 @@ class Sm3Client(
         const val DEFAULT_HOST = "192.168.81.1"
         const val DEFAULT_PORT = 777
         private const val OP_FRAMES = 0xfe
+
+        /** Where in [Recorded.opening] the CAN channel starts, past the greeting. */
+        private const val CAN_FROM = 11
+
+        /** A K-line session is taken for dead after this long; P3max is 5 s. */
+        private const val K_SESSION_MS = 4000L
+
+        /** How long a module that said "wait" is waited for. */
+        private const val K_PENDING_MS = 5000L
+        private const val K_BUSY = 10
+
+        /** The adapter's own time around a K-line exchange: wake-up, 255 bytes at 10400. */
+        private const val K_SLACK_MS = 1500L
+
+        /** An address at five baud is two seconds, and then the key bytes. */
+        private const val K_SLOW_MS = 6000L
         private const val OP_VOLTAGES = 0x20
         private const val VOLTAGES_LENGTH = 6
 

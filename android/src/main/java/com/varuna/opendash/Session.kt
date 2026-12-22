@@ -71,6 +71,7 @@ object Session {
         this.catalogue = catalogue
         modulesFound = emptyMap()
         diagnostics.answerIds = catalogue?.answerIds.orEmpty()
+        diagnostics.faultRequests = catalogue?.faultRequests.orEmpty()
         if (catalogue?.uds == true) diagnostics.uds = true
     }
 

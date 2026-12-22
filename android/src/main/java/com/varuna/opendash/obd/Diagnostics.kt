@@ -2,6 +2,7 @@ package com.varuna.opendash.obd
 
 import com.varuna.opendash.data.Catalogue
 import com.varuna.opendash.protocol.IsoTp
+import com.varuna.opendash.protocol.KLine
 import com.varuna.opendash.protocol.Sm3Client
 
 /**
@@ -94,11 +95,13 @@ class Diagnostics(private val sm3: Sm3Client) {
      * permanent codes. 0x21 ReadDataByLocalIdentifier and 0x18
      * ReadDiagnosticTroubleCodesByStatus are KWP2000's names for what UDS does
      * with 0x22 and 0x19: PSA, Mitsubishi and the older Hyundai and Kia
-     * modules answer those and not the UDS ones.
+     * modules answer those and not the UDS ones. 0x13 is KWP2000's
+     * ReadDiagnosticTroubleCodes, the list without status that the older
+     * Hyundai and Kia modules on a K-line have instead of 0x18.
      */
     private val readServices =
         setOf(
-            0x01, 0x02, 0x03, 0x06, 0x07, 0x09, 0x0A, 0x18, 0x19, 0x1A, 0x21, 0x22, 0x2C, 0xAA, 0x3E, 0xA9, 0x20,
+            0x01, 0x02, 0x03, 0x06, 0x07, 0x09, 0x0A, 0x13, 0x18, 0x19, 0x1A, 0x21, 0x22, 0x2C, 0xAA, 0x3E, 0xA9, 0x20,
         )
 
     /**
@@ -195,6 +198,15 @@ class Diagnostics(private val sm3: Sm3Client) {
      */
     @Volatile
     var answerIds: Map<Int, Set<Int>> = emptyMap()
+
+    /** The ways to wake a K-line module, which the catalogue lists where CAN has an answer id. */
+    private fun linksOf(module: Int): List<KLine.Link> =
+        if (module == KLine.OBD && answerIds[module] == null) listOf(KLine.OBD_LINK)
+        else KLine.links(answerIds[module].orEmpty())
+
+    /** How the catalogue in use says each K-line module is asked for its faults. */
+    @Volatile
+    var faultRequests: Map<Int, List<ByteArray>> = emptyMap()
 
     private fun answersOn(txId: Int): Int =
         if (answerIds[txId].isNullOrEmpty()) responseIdFor(txId) else LISTED
@@ -306,6 +318,9 @@ class Diagnostics(private val sm3: Sm3Client) {
         refuseIfNotRead(payload)
         asking.lock()
         try {
+            if (KLine.isKLine(txId)) {
+                return sm3.askKLine(txId, linksOf(txId), payload)?.takeIf { answers(payload, it) }
+            }
             replies.clear()
             waiting = true
             return exchange(txId, payload, timeoutMs, rxId)
@@ -603,7 +618,18 @@ class Diagnostics(private val sm3: Sm3Client) {
      * broadcast too and, answering first, would hand back its own few PIDs as
      * the whole answer.
      */
-    val obdTx: Int get() = if (uds) ENGINE else FUNCTIONAL
+    val obdTx: Int get() = if (obdOnKLine) KLine.OBD else if (uds) ENGINE else FUNCTIONAL
+
+    /**
+     * Whether OBD is on the K-line: a car from before 2008 without CAN. Found
+     * by [identify], which looks there only when nothing answers on CAN.
+     */
+    @Volatile
+    var obdOnKLine: Boolean = false
+        private set
+
+    /** Where a broadcast goes. */
+    private val everyone: Int get() = if (obdOnKLine) KLine.OBD else FUNCTIONAL
 
     fun mode01(pid: Int, txId: Int = obdTx): ByteArray? {
         val r = request(txId, byteArrayOf(0x01, pid.toByte()), rxId = ANY) ?: return null
@@ -638,6 +664,10 @@ class Diagnostics(private val sm3: Sm3Client) {
         if (pids.size == 1) {
             val only = mode01(pids[0], txId) ?: return emptyMap()
             return mapOf(pids[0] to only)
+        }
+        // Six at a time is CAN's. On a K-line a request carries one.
+        if (KLine.isKLine(txId)) {
+            return pids.mapNotNull { pid -> mode01(pid, txId)?.let { pid to it } }.toMap()
         }
         val payload = ByteArray(pids.size + 1)
         payload[0] = 0x01
@@ -864,6 +894,12 @@ class Diagnostics(private val sm3: Sm3Client) {
     fun requestAll(payload: ByteArray, timeoutMs: Long = 1500): Map<Int, ByteArray> {
         refuseIfNotRead(payload)
         require(payload.size <= SINGLE_FRAME_BYTES) { "a broadcast has to fit one frame" }
+        // The adapter hands over the first answer, and before CAN the engine
+        // was nearly always the only one there.
+        if (obdOnKLine) {
+            val r = request(KLine.OBD, payload) ?: return emptyMap()
+            return if ((r[0].toInt() and 0xff) == (payload[0].toInt() and 0xff) + 0x40) mapOf(KLine.OBD to r) else emptyMap()
+        }
         asking.lock()
         try {
             replies.clear()
@@ -937,7 +973,7 @@ class Diagnostics(private val sm3: Sm3Client) {
      */
     fun moduleFaults(module: Int): ModuleFaults {
         fun read(list: List<Fault>) = ModuleFaults(module, ModuleFaults.Outcome.READ, list)
-        if (!uds && answerIds.isEmpty()) {
+        if (!uds && answerIds.isEmpty() && !KLine.isKLine(module)) {
             val emits = streamIdFor(module)
             val answers = responseIdFor(module)
             val frames = raw(
@@ -954,10 +990,15 @@ class Diagnostics(private val sm3: Sm3Client) {
             )
         }
         var heard = false
-        for (request in FAULT_REQUESTS) {
+        val requests = if (KLine.isKLine(module)) {
+            (faultRequests[module].orEmpty() + KWP_FAULT_REQUESTS).distinctBy { it.toList() }
+        } else {
+            FAULT_REQUESTS
+        }
+        for (request in requests) {
             val r = request(module, request, timeoutMs = 1000) ?: continue
             heard = true
-            (FaultLists.uds(r) ?: FaultLists.kwp(r))?.let { return read(it) }
+            (FaultLists.uds(r) ?: FaultLists.kwp(r) ?: FaultLists.kwpPlain(r))?.let { return read(it) }
         }
         return ModuleFaults(
             module,
@@ -967,7 +1008,7 @@ class Diagnostics(private val sm3: Sm3Client) {
     }
 
     private fun faults(mode: Int, pending: Boolean): List<Dtc> {
-        val r = request(FUNCTIONAL, byteArrayOf(mode.toByte()), rxId = ANY) ?: return emptyList()
+        val r = request(everyone, byteArrayOf(mode.toByte()), rxId = ANY) ?: return emptyList()
         // 43 <count> <pairs...> on a segmented answer, 43 <pairs...> on a short one.
         if (r.isEmpty() || (r[0].toInt() and 0xff) != mode + 0x40) return emptyList()
         val body = if (r.size > 1 && r.size % 2 == 0) r.copyOfRange(2, r.size)
@@ -977,6 +1018,9 @@ class Diagnostics(private val sm3: Sm3Client) {
 
     /** Mode 09 PID 02: the VIN, as the engine reports it. */
     fun vin(): String? {
+        // On a K-line it comes as five answers of four letters, and few of
+        // those cars say it at all.
+        if (obdOnKLine) return null
         val r = request(FUNCTIONAL, byteArrayOf(0x09, 0x02), rxId = ANY) ?: return null
         if (r.size < 4 || (r[0].toInt() and 0xff) != 0x49) return null
         // 49 02 <count> then the characters
@@ -992,6 +1036,7 @@ class Diagnostics(private val sm3: Sm3Client) {
         // answer costs one request. A UDS engine refuses `1A` (`7F 1A 11`,
         // service not supported) at once, so asking costs nothing there either.
         uds = false
+        obdOnKLine = false
         // A PSA engine is not at 7E0, and there every question here would wait
         // out its whole time: fourteen seconds before anything else could
         // start. Two unanswered and nobody at the address is the end of it.
@@ -1021,7 +1066,14 @@ class Diagnostics(private val sm3: Sm3Client) {
         if (heard || isThere(txId, timeoutMs = 600)) identifyUds(txId)?.let { return it }
         // Neither. Every car since 2008 still says its VIN over OBD, and the
         // VIN is what a scan is remembered by.
-        val vin = vin()?.takeIf { it.isNotBlank() } ?: return gm
+        val vin = vin()?.takeIf { it.isNotBlank() }
+        if (vin == null) {
+            // Nobody at all on CAN: it may be a car from before it.
+            if (!heard && !KLine.isKLine(txId) && mode01(0x00) == null) {
+                obdOnKLine = sm3.wakes(KLine.OBD, linksOf(KLine.OBD))
+            }
+            return gm
+        }
         return VehicleId(vin, gm.system, gm.engine, gm.calibration, gm.moduleSerial)
     }
 
@@ -1098,12 +1150,16 @@ class Diagnostics(private val sm3: Sm3Client) {
     fun <T> whileStreaming(module: Int, block: () -> T): T = withTesterPresent(module, block)
 
     private fun <T> withTesterPresent(module: Int = ENGINE, block: () -> T): T {
+        // Sm3Client wakes a K-line module again when its session has lapsed.
+        if (KLine.isKLine(module)) return block()
         val running = java.util.concurrent.atomic.AtomicBoolean(true)
         val hb = kotlin.concurrent.thread(name = "tester-present", isDaemon = true) {
             while (running.get()) {
                 try {
                     Thread.sleep(TESTER_PRESENT_MS)
-                    if (running.get()) {
+                    // Not while the block is on a K-line module: the beat is
+                    // CAN, and would take the channel away from under it.
+                    if (running.get() && !sm3.onKLine) {
                         sm3.send(module, if (uds) UDS_TESTER_PRESENT else TESTER_PRESENT)
                     }
                 } catch (_: InterruptedException) {
@@ -1161,6 +1217,7 @@ class Diagnostics(private val sm3: Sm3Client) {
      * did not happen.
      */
     fun keepAlive(module: Int = ENGINE) {
+        if (KLine.isKLine(module)) return
         fire(module, if (uds) UDS_TESTER_PRESENT else TESTER_PRESENT)
     }
 
@@ -1293,7 +1350,7 @@ class Diagnostics(private val sm3: Sm3Client) {
      * that has no F190, or speaks KWP2000 and has no `22` at all, says so.
      */
     fun isThere(module: Int, timeoutMs: Long = 250): Boolean =
-        request(module, byteArrayOf(0x22, 0xF1.toByte(), 0x90.toByte()), timeoutMs = timeoutMs) != null
+        if (KLine.isKLine(module)) sm3.wakes(module, linksOf(module)) else request(module, byteArrayOf(0x22, 0xF1.toByte(), 0x90.toByte()), timeoutMs = timeoutMs) != null
 
     /**
      * Everything [module] will say about itself.
@@ -1499,6 +1556,13 @@ class Diagnostics(private val sm3: Sm3Client) {
             byteArrayOf(0x18, 0x00, 0xFF.toByte(), 0x00),
         )
 
+        /** The same on a K-line, after what the catalogue says. */
+        private val KWP_FAULT_REQUESTS = listOf(
+            byteArrayOf(0x18, 0x00, 0xFF.toByte(), 0x00),
+            byteArrayOf(0x18, 0x02, 0xFF.toByte(), 0x00),
+            byteArrayOf(0x13, 0xFF.toByte(), 0x00),
+        )
+
         /** The addresses an answer to [txId] may arrive on; empty for "any". */
         fun answersFor(txId: Int, rxId: Int): List<Int> = when {
             rxId == PAIRED -> listOf(txId + 8, txId + 0x6A)
@@ -1575,6 +1639,8 @@ class Diagnostics(private val sm3: Sm3Client) {
         fun requestIdFor(rxId: Int, asked: Int): Int = when {
             rxId in 0x7E8..0x7EF -> rxId - 8
             rxId in 0x640..0x65F -> rxId - 0x400
+            // A K-line module has one name, not a request and an answer id.
+            KLine.isKLine(rxId) -> rxId
             else -> asked
         }
 

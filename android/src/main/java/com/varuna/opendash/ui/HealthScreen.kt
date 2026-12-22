@@ -33,6 +33,7 @@ import com.varuna.opendash.obd.Diagnostics
 import com.varuna.opendash.obd.Fault
 import com.varuna.opendash.obd.ModuleFaults
 import com.varuna.opendash.obd.Readiness
+import com.varuna.opendash.protocol.KLine
 import java.util.Locale
 import kotlin.concurrent.thread
 
@@ -172,7 +173,7 @@ fun HealthScreen(plugins: PluginRepository, settings: Settings) {
     }
 }
 
-private fun address(module: Int) = String.format(Locale.ROOT, "0x%03X", module)
+private fun address(module: Int) = if (KLine.isKLine(module)) KLine.text(module) else String.format(Locale.ROOT, "0x%03X", module)
 
 /** What the catalogue in use says about each list. Blocking. */
 private fun meaningsOf(
@@ -234,7 +235,7 @@ private fun ModuleFaultsPanel(plugins: PluginRepository, settings: Settings, ena
                             val listed = c?.takeIf { it.uds }?.let { cat ->
                                 cat.namedModules.filter { model.isNotEmpty() && cat.modelOf(it) == model }
                                     .flatMap { cat.addressesByModule[it].orEmpty() }
-                            }.orEmpty().filter { it in 1..0x7ff && it != Diagnostics.FUNCTIONAL }
+                            }.orEmpty().filter { (it in 1..0x7ff && it != Diagnostics.FUNCTIONAL) || KLine.isKLine(it) }
                             val candidates = listed.distinct().sorted().ifEmpty { null }
                             val total = candidates?.size ?: if (d.uds) 8 else Diagnostics.MODULES.size
                             var n = 0

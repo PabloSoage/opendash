@@ -410,6 +410,44 @@ The planner is checked against the wire in the analysis repository
 identifiers in the same order the factory tool did, and fed the frame the car
 sent it returns 735 rpm and 24 °C.
 
+## K-line
+
+Read out of the manufacturer's libraries and compared with a capture of its
+software looking for OBD, whose requests come out identical. **No answer has
+been captured**, because no car with a K-line was on the other end: the answer
+layouts below are what the library does with them.
+
+The adapter does the line. It makes the wake-up pulse, adds the header length
+and the checksum, and takes both off the answer. All numbers little-endian.
+
+The channel block (`0x50`, 305 bytes, then `0x51` and `0x52` as for CAN) carries
+a UART: `16` = 1, baud at `17` (10400), the K pin twice at `21` and `22`, the L
+pin at `23` (0 for none), `24` = 3, `25` = 8 data bits, `27` = which answers pass
+(bit 0 by tester address, bit 1 by module), and at `34`/`35` those addresses.
+Then `0x53` with `03 00` connects and `01 00` disconnects.
+
+| op | what | data |
+|---|---|---|
+| `0x01` | fast init and first request | `00`, 1 = wants an answer, idle, low and wake-up times (300, 25, 50 ms), five more timings, format, target, tester, service bytes |
+| `0x02` | request in an open session | the same with the three first times at 0. Without format, addresses or service: one more answer to the last request |
+| `0x04` | five-baud init | `00 00`, address, `08 01`, six timings, 200000 as u32 |
+| `0x05` | ISO 9141 request | `00`, longest answer, five timings, `68 6A F1`, service bytes |
+
+The answer's `op` is a status: `00` fine, `0B` nobody spoke, anything else a
+refusal. Its data are a byte, the format, target and source of the header, and
+the service bytes from offset 4. For a five-baud init: the baud rate (u32) and
+the two key bytes.
+
+The format byte is `80` for a module by address and `C0` by function. Hyundai's
+and Kia's body modules want its low bit set (`81`), and the catalogue says which.
+It also says the pin, which is not always 7: on those cars the engine is on 7,
+ABS and steering on 8 and body, climate and airbag on 12.
+
+A module drops the session after five seconds without a request. `Sm3Client`
+wakes it again when it has been quiet for four, so there is no heartbeat, and
+moves the channel back to CAN with the end of the opening when something on CAN
+is asked next.
+
 ## Identifying the car
 
 Not from make and model. GM service `0x1A` with a local identifier. The engine

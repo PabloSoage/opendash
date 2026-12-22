@@ -1,5 +1,7 @@
 package com.varuna.opendash.data
 
+import com.varuna.opendash.protocol.KLine
+
 /**
  * Which modules of a model a car has, for a catalogue whose modules do not
  * name themselves (Hyundai, Kia, PSA, Mitsubishi).
@@ -182,9 +184,10 @@ class Fitting(private val catalogue: Catalogue) {
 
         /**
          * Where an engine is, in the order to look: 7E0; 7E7 in Hyundais and
-         * Kias with the older D engines, a Sonata NF CRDi among them; and 6A8 in PSA.
+         * Kias with the older D engines, a Sonata NF CRDi among them; 6A8 in
+         * PSA; and on the K-line of pin 7 in Hyundais and Kias before CAN.
          */
-        val ENGINES = listOf(0x7E0, 0x7E7, 0x6A8)
+        val ENGINES = listOf(0x7E0, 0x7E7, 0x6A8, KLine.address(7, 0x11), KLine.address(7, 0x12))
 
         /** Asked and refused, or not answered. */
         private const val NOBODY = -1

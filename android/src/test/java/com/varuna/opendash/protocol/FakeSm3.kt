@@ -20,7 +20,70 @@ class FakeSm3(
     /** How long a module takes to answer. */
     private val thinkMs: Long = 12,
     private val modules: List<Module>,
+    private val kline: List<KModule> = emptyList(),
 ) : AutoCloseable {
+
+    /**
+     * A module on a K-line. It hears nothing until it is woken on its own pin
+     * with its own kind of header, and forgets after [forgetsMs] of silence.
+     */
+    class KModule(
+        val pin: Int,
+        val address: Int,
+        val mark: Int = 0,
+        val forgetsMs: Long = 5000,
+        /** 0 for a fast init; else the second key byte of a five-baud one. */
+        val slowKey: Int = 0,
+        val functional: Boolean = false,
+        val reply: (String) -> List<String>,
+    ) {
+        internal var awakeUntil = 0L
+        internal val left = ArrayDeque<String>()
+    }
+
+    /** The pin of the K-line channel, 0 while the channel is CAN. */
+    @Volatile var pin = 0
+        private set
+
+    /** What a K-line message gets: a status, and the data of the answer. */
+    private fun onKLine(op: Int, d: ByteArray): Pair<Int, ByteArray> {
+        val now = System.currentTimeMillis()
+        val nobody = 0x0B to ByteArray(0)
+        fun say(m: KModule, hex: String) = 0 to byteArrayOf(0, 0x80.toByte(), 0xF1.toByte(), m.address.toByte()) +
+            hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        if (pin == 0) return 0x06 to ByteArray(0)
+        val onPin = kline.filter { it.pin == pin }
+        if (op == 0x04) {
+            val m = onPin.firstOrNull { it.slowKey != 0 && d[2] == 0x33.toByte() } ?: return nobody
+            m.awakeUntil = now + m.forgetsMs
+            val keys = if (m.slowKey == 0x08) byteArrayOf(8, 8) else byteArrayOf(m.slowKey.toByte(), 0x8F.toByte())
+            return 0 to byteArrayOf(0xA0.toByte(), 0x28, 0, 0) + keys + byteArrayOf(0)
+        }
+        val from = if (op == 0x05) 15 else 0x15
+        if (op != 0x05 && d.size == from) {
+            val m = onPin.firstOrNull { it.left.isNotEmpty() } ?: return nobody
+            return say(m, m.left.removeFirst())
+        }
+        val m = onPin.firstOrNull { m ->
+            when {
+                op == 0x05 -> m.slowKey == 0x08
+                m.functional -> d[18] == 0xC0.toByte() && d[19] == 0x33.toByte()
+                else -> d[19].toInt() and 0xff == m.address && (d[18].toInt() and 0xff) == (0x80 or m.mark)
+            }
+        } ?: return nobody
+        val request = d.copyOfRange(from, d.size).joinToString("") { "%02X".format(it) }
+        heard.add("K%d:%02X ".format(pin, m.address) + request)
+        if (op == 0x01) {
+            if (m.slowKey != 0) return nobody
+            m.awakeUntil = now + m.forgetsMs
+            return say(m, "C1EF8F")
+        }
+        if (now > m.awakeUntil) return nobody
+        m.awakeUntil = now + m.forgetsMs
+        m.left.clear()
+        m.left.addAll(m.reply(request))
+        return if (m.left.isEmpty()) nobody else say(m, m.left.removeFirst())
+    }
 
     class Module(
         val asked: Int,
@@ -61,6 +124,13 @@ class FakeSm3(
                 val len = Frame.le16(head, 13)
                 val rest = ByteArray(Frame.stride(len) - Frame.HEADER)
                 input.readFully(rest)
+                val op = head[12].toInt() and 0xff
+                if (op == 0x50) pin = if (rest[16] == 1.toByte() && len == 305) rest[21].toInt() else 0
+                if (op in 0x01..0x05) {
+                    val (status, data) = onKLine(op, rest.copyOf(len))
+                    send(out, message(status, data))
+                    continue
+                }
                 send(out, message(0x00, ByteArray(66)))
                 if (len >= 19 && rest[0] == 0x60.toByte() && rest[1] == 0x80.toByte()) {
                     onFrame(out, Frame.le32(rest, 7), rest.copyOfRange(11, 19))
@@ -71,6 +141,11 @@ class FakeSm3(
     }
 
     private fun onFrame(out: OutputStream, id: Int, frame: ByteArray) {
+        // With the channel on a K-line nothing is on the bus.
+        if (pin != 0) {
+            heard.add("LOST %03X".format(id))
+            return
+        }
         val pci = frame[0].toInt() and 0xff
         if (pci shr 4 == 3) {
             synchronized(held) { held.remove(id) }?.let { frames ->

@@ -412,9 +412,16 @@ catalogue, but no car of those makes has been connected yet. For Hyundai, Kia,
 Mitsubishi and PSA a catalogue carries an *ECU pack* (`ecus.tsv.gz`,
 `ecus.pack`, `fitted.tsv.gz`; the format is in `data/EcuPack.kt`), because
 `parameters.tsv` can only name values that are a whole answer. The packs have
-been read against simulated modules only. K-line and 29-bit CAN are not
-covered, which leaves out older cars of all four and most of the other
-Scanmatik brands.
+been read against simulated modules only.
+
+Hyundai and Kia packs also describe the modules on a **K-line** (`kline.tsv.gz`):
+ABS, airbag, climate and body on cars of around 2005 to 2010, and the engine
+too before that. A car with no CAN at all gets its standard OBD over the K-line
+as well, by fast init or at five baud. The requests are built the way the
+manufacturer's library builds them and match its captured ones, but **no K-line
+module has answered this app yet**: the layout of the answers comes from the
+library alone. See [docs/protocol.md](docs/protocol.md#k-line). The K-line cars
+of the other brands, and 29-bit CAN, are not covered.
 
 Installs are per brand and not per model, because that is the shape of the
 source data. GDS2 organises by module configuration, not by car: the 221
