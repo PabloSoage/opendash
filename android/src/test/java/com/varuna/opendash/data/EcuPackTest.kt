@@ -118,7 +118,10 @@ class EcuPackTest {
     fun theRealPacksOpen() {
         val root = System.getenv("OPENDASH_PLUGINS")
         assumeTrue("OPENDASH_PLUGINS not set", root != null)
-        for (brand in listOf("hyundai-scanmatik", "kia-scanmatik", "mitsubishi-mut3se", "psa-diagbox")) {
+        for (brand in listOf(
+            "hyundai-scanmatik", "kia-scanmatik", "mitsubishi-mut3se", "psa-diagbox",
+            "mitsubishi-scanmatik", "gm-daewoo-scanmatik", "chinese-scanmatik", "russian-scanmatik",
+        )) {
             val t0 = System.currentTimeMillis()
             val c = Catalogue.load(File(root!!, brand))!!
             val t1 = System.currentTimeMillis()
@@ -136,6 +139,32 @@ class EcuPackTest {
                     "$rows values in ${blocks.size} blocks, open in ${t1 - t0} ms, " +
                     "largest of 400 modules: $biggest ${c.parametersFor(biggest).size}",
             )
+        }
+    }
+
+    /** The groups for any engine name rows by the key the app gives them, so most engines have enough. */
+    @Test
+    fun theGroupsForAnyEngineFitTheEngines() {
+        val root = System.getenv("OPENDASH_PLUGINS")
+        assumeTrue("OPENDASH_PLUGINS not set", root != null)
+        for (brand in listOf("hyundai-scanmatik", "kia-scanmatik")) {
+            val groups = Presets.read(File(File(root!!, brand), "profiles.txt").readText())
+            assertEquals(2, groups.size)
+            assertTrue(groups.all { it.module == Presets.ANY })
+            val c = Catalogue.load(File(root, brand))!!
+            val engines = c.namedModules.filter { m ->
+                listOf("Engine", "Leaded", "Unleaded").any { c.shortName(m).startsWith(it) } &&
+                    c.addressesByModule[m].orEmpty().any { it == 0x7E0 || it == 0x7E7 }
+            }
+            var fit = 0
+            for (m in engines) {
+                val letter = m.substringAfterLast(" · ").take(1)
+                val group = groups.first { it.name.startsWith(if (letter == "D") "Diesel" else "Petrol") }
+                val rows = c.parametersFor(m, c.variantsOf(m).first().name).mapTo(HashSet()) { it.rowKey }
+                if (group.keys.count { it in rows } >= Presets.ENOUGH) fit++
+            }
+            println("$brand groups: $fit of ${engines.size} engine modules")
+            assertTrue(fit >= 0.9 * engines.size)
         }
     }
 }

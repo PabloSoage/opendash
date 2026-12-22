@@ -28,6 +28,17 @@ class Presets(context: Context) {
         prefs.getStringSet(namesKey(module), emptySet()).orEmpty().sorted()
 
     /**
+     * Groups of no one module that fit the rows on screen.
+     *
+     * Hyundai and Kia list hundreds of engines, each with its own requests, so
+     * their catalogue publishes one group for all of them: `module *`, with
+     * every engine's row for each quantity. It is offered where the module on
+     * screen has [ENOUGH] of its rows, which leaves out the airbag.
+     */
+    fun shared(rows: Set<String>): List<String> =
+        names(ANY).filter { name -> load(ANY, name).count { it in rows } >= ENOUGH }
+
+    /**
      * The row keys of one preset, in the order they were written.
      *
      * Order is not decoration. It decides which identifiers share a packet and
@@ -40,6 +51,7 @@ class Presets(context: Context) {
      * form rather than not at all.
      */
     fun load(module: String, name: String): List<String> {
+        if (module != ANY && !has(module, name)) return if (has(ANY, name)) load(ANY, name) else emptyList()
         val ordered = prefs.getString(orderKey(module, name), null)
         if (ordered != null) {
             return ordered.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
@@ -58,7 +70,7 @@ class Presets(context: Context) {
      * written before this existed and most of the ones written after.
      */
     fun always(module: String, name: String): Set<String> =
-        prefs.getString(alwaysKey(module, name), null)
+        if (module != ANY && !has(module, name) && has(ANY, name)) always(ANY, name) else prefs.getString(alwaysKey(module, name), null)
             ?.lineSequence()?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
             .orEmpty()
 
@@ -84,6 +96,10 @@ class Presets(context: Context) {
     }
 
     fun forget(module: String, name: String) {
+        if (module != ANY && !has(module, name)) {
+            if (has(ANY, name)) forget(ANY, name)
+            return
+        }
         val all = names(module).toMutableSet()
         all.remove(name)
         prefs.edit()
@@ -134,33 +150,6 @@ class Presets(context: Context) {
     )
 
     /**
-     * Every preset in [text], parsed and nothing more.
-     *
-     * Reading is separate from storing because a catalogue's profiles have to
-     * be shown before they are taken: a list of what a catalogue offers is the
-     * difference between a button that might do something and one that says
-     * what it will do.
-     *
-     * A file may hold several, one after another, with `#` for comments.
-     */
-    fun read(text: String): List<Entry> {
-        val out = ArrayList<Entry>()
-        val current = StringBuilder()
-        fun flush() {
-            if (current.isNotEmpty()) parse(current.toString())?.let { out.add(it) }
-            current.setLength(0)
-        }
-        for (line in text.lineSequence()) {
-            val trimmed = line.trim()
-            if (trimmed.startsWith("#")) continue
-            if (trimmed.startsWith(MAGIC)) flush()
-            if (trimmed.isNotEmpty()) current.appendLine(trimmed)
-        }
-        flush()
-        return out
-    }
-
-    /**
      * Read one back, returning the name it was stored under.
      *
      * Null when [text] is not a preset at all. That case is half the work: a
@@ -204,40 +193,73 @@ class Presets(context: Context) {
         return taken
     }
 
-    private fun parse(block: String): Entry? {
-        val lines = block.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-        if (lines.firstOrNull()?.startsWith(MAGIC) != true) return null
-        var module = ""
-        var name = ""
-        val keys = LinkedHashSet<String>()
-        val always = LinkedHashSet<String>()
-        for (line in lines.drop(1)) {
-            val tab = line.indexOf('\t')
-            val head = if (tab > 0) line.substring(0, tab) else ""
-            val rest = if (tab > 0) line.substring(tab + 1) else ""
-            when (head) {
-                "module" -> module = rest
-                "name" -> name = rest
-                // Named here AND added to the rows: one of these is still a row
-                // of the preset, it just does not take its turn. Listing it
-                // only here would make an older build drop it entirely.
-                "every" -> if (rest.isNotEmpty()) { always.add(rest); keys.add(rest) }
-                else -> keys.add(line)
+    companion object {
+        /** The module of a group that is for whichever module it fits. */
+        const val ANY = "*"
+
+        /** Rows on screen that make such a group worth offering. */
+        const val ENOUGH = 8
+
+        private const val MAGIC = "opendash-preset"
+
+        /**
+         * Every preset in [text], parsed and nothing more.
+         *
+         * Reading is separate from storing because a catalogue's profiles have to
+         * be shown before they are taken: a list of what a catalogue offers is the
+         * difference between a button that might do something and one that says
+         * what it will do.
+         *
+         * A file may hold several, one after another, with `#` for comments.
+         */
+        fun read(text: String): List<Entry> {
+            val out = ArrayList<Entry>()
+            val current = StringBuilder()
+            fun flush() {
+                if (current.isNotEmpty()) parse(current.toString())?.let { out.add(it) }
+                current.setLength(0)
             }
+            for (line in text.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("#")) continue
+                if (trimmed.startsWith(MAGIC)) flush()
+                if (trimmed.isNotEmpty()) current.appendLine(trimmed)
+            }
+            flush()
+            return out
         }
-        if (module.isEmpty() || name.isEmpty() || keys.isEmpty()) return null
-        return Entry(module, name, keys.toList(), always)
-    }
 
-    private fun namesKey(module: String) = "names|$module"
+        private fun parse(block: String): Entry? {
+            val lines = block.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+            if (lines.firstOrNull()?.startsWith(MAGIC) != true) return null
+            var module = ""
+            var name = ""
+            val keys = LinkedHashSet<String>()
+            val always = LinkedHashSet<String>()
+            for (line in lines.drop(1)) {
+                val tab = line.indexOf('\t')
+                val head = if (tab > 0) line.substring(0, tab) else ""
+                val rest = if (tab > 0) line.substring(tab + 1) else ""
+                when (head) {
+                    "module" -> module = rest
+                    "name" -> name = rest
+                    // Named here AND added to the rows: one of these is still a row
+                    // of the preset, it just does not take its turn. Listing it
+                    // only here would make an older build drop it entirely.
+                    "every" -> if (rest.isNotEmpty()) { always.add(rest); keys.add(rest) }
+                    else -> keys.add(line)
+                }
+            }
+            if (module.isEmpty() || name.isEmpty() || keys.isEmpty()) return null
+            return Entry(module, name, keys.toList(), always)
+        }
 
-    private fun entryKey(module: String, name: String) = "set|$module|$name"
+        private fun namesKey(module: String) = "names|$module"
 
-    private fun orderKey(module: String, name: String) = "order|$module|$name"
+        private fun entryKey(module: String, name: String) = "set|$module|$name"
 
-    private fun alwaysKey(module: String, name: String) = "every|$module|$name"
+        private fun orderKey(module: String, name: String) = "order|$module|$name"
 
-    private companion object {
-        const val MAGIC = "opendash-preset"
+        private fun alwaysKey(module: String, name: String) = "every|$module|$name"
     }
 }

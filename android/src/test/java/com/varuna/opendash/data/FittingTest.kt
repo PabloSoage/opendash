@@ -32,7 +32,7 @@ class FittingTest {
         }
         var asked = 0
         val r = Fitting(c).find(
-            model, 0x7E0,
+            model, listOf(0x7E0),
             isThere = { it in has },
             ask = { p, address -> asked++; has.getValue(address)[p.id] },
         )
@@ -80,7 +80,7 @@ class FittingTest {
     fun theOnesWhoseModulesAreAlternatives() {
         val root = System.getenv("OPENDASH_PLUGINS")
         assumeTrue("OPENDASH_PLUGINS not set", root != null)
-        for (brand in listOf("mitsubishi-mut3se", "psa-diagbox")) {
+        for (brand in listOf("mitsubishi-mut3se", "psa-diagbox", "mitsubishi-scanmatik", "chinese-scanmatik")) {
             val c = Catalogue.load(File(root!!, brand))!!
             val s = Score()
             val random = java.util.Random(1)
@@ -95,6 +95,57 @@ class FittingTest {
                     "${s.asked / s.cars} requests a car, at most ${s.most}",
             )
             assertTrue(s.wrong < 0.1 * s.there)
+        }
+    }
+
+    @Test
+    fun theYearsOfAVariantAndOfAVin() {
+        assertEquals(setOf(2006, 2008, 2009, 2010), Fitting.yearsOf("2006, 2008-2010 [0224e0]"))
+        assertEquals(emptySet<Int>(), Fitting.yearsOf("BSM M16 [202000]"))
+        assertEquals(2006, Fitting.yearOf("XXXXXXXXX6X000000"))
+        assertEquals(2010, Fitting.yearOf("XXXXXXXXXAX000000"))
+        assertEquals(null, Fitting.yearOf("XXXXXXXXXZX000000"))
+        assertEquals(null, Fitting.yearOf(null))
+    }
+
+    /** The same cars with nobody saying which model they are. */
+    @Test
+    fun theModelOfACarNobodyNamed() {
+        val root = System.getenv("OPENDASH_PLUGINS")
+        assumeTrue("OPENDASH_PLUGINS not set", root != null)
+        for (brand in listOf("hyundai-scanmatik", "kia-scanmatik", "mitsubishi-scanmatik", "psa-diagbox", "chinese-scanmatik")) {
+            val c = Catalogue.load(File(root!!, brand))!!
+            val pack = c.pack!!
+            val random = java.util.Random(1)
+            var cars = 0; var alone = 0; var level = 0; var missed = 0; var asked = 0; var most = 0
+            for (model in c.models) {
+                val modules = c.namedModules.filter { c.modelOf(it) == model }
+                val engines = modules.groupBy { it.substringAfter(" · ", "") }.values
+                val some = if (brand.startsWith("hyundai") || brand.startsWith("kia")) engines.toList() else listOf(modules)
+                for (ofCar in some) {
+                    val car = ofCar.flatMap { c.variantsOf(it) }
+                        .groupBy { it.ecu!!.tx }.values.map { it[random.nextInt(it.size)] }
+                    if (car.size < 2) continue
+                    val has = car.associate { v ->
+                        val sizes = HashMap<Int, Int>()
+                        for (p in pack.valuesOf(v.ecu!!)) p.packed!!.let {
+                            sizes[it.id] = maxOf(sizes[it.id] ?: 0, it.at + it.bytes - it.header)
+                        }
+                        v.ecu!!.tx to sizes
+                    }
+                    var n = 0
+                    val g = Fitting(c).guess({ it in has }, { p, a -> n++; has.getValue(a)[p.id] })
+                    cars++; asked += n; most = maxOf(most, n)
+                    val top = g.filter { it.score == g.first().score }.map { it.model }
+                    when {
+                        top == listOf(model) -> alone++
+                        model in top -> level++
+                        else -> missed++
+                    }
+                }
+            }
+            println("$brand guess: $cars cars, $alone alone, $level level with others, $missed missed, ${asked / cars} requests a car, at most $most")
+            assertTrue(missed <= 0.05 * cars)
         }
     }
 }

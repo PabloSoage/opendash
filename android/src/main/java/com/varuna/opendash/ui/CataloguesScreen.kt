@@ -83,7 +83,7 @@ fun CataloguesScreen(repository: PluginRepository, settings: Settings) {
     val profiles = remember(installed, repository.revision) {
         installed.flatMap { brand ->
             repository.profilesOf(brand)?.let { text ->
-                presets.read(text).map { brand to it }
+                Presets.read(text).map { brand to it }
             }.orEmpty()
         }
     }
@@ -258,7 +258,9 @@ fun CataloguesScreen(repository: PluginRepository, settings: Settings) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(entry.name, style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                brand + " · " + entry.module + " · " +
+                                brand + " · " +
+                                    (if (entry.module == Presets.ANY) stringResource(R.string.catalogues_profile_any) else entry.module) +
+                                    " · " +
                                     stringResource(R.string.catalogues_entry, entry.keys.size),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,

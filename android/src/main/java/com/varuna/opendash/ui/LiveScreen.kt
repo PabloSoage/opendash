@@ -67,6 +67,7 @@ import com.varuna.opendash.Session
 import com.varuna.opendash.data.CarProfile
 import com.varuna.opendash.data.Catalogue
 import com.varuna.opendash.data.Fitting
+import com.varuna.opendash.data.Packed
 import com.varuna.opendash.data.Monitor
 import com.varuna.opendash.data.Presets
 import com.varuna.opendash.data.PluginRepository
@@ -179,8 +180,17 @@ fun LiveScreen(
     var releaseNote by remember { mutableStateOf<Int?>(null) }
     val presets = remember { Presets(context) }
     var presetRevision by remember { mutableIntStateOf(0) }
-    val presetNames = remember(settings.catalogueModule, presetRevision) {
-        presets.names(settings.catalogueModule)
+    val presetNames = remember(settings.catalogueModule, presetRevision, rows) {
+        // The module's own, then the ones of no module in particular that fit it.
+        (presets.names(settings.catalogueModule) + presets.shared(rows.mapTo(HashSet()) { it.key })).distinct()
+    }
+
+    /** A group's rows as this list has them. One of no module names every engine's, so the rest of those are not missing. */
+    fun presetKeys(name: String): List<String> {
+        val keys = presets.load(settings.catalogueModule, name)
+        if (presets.has(settings.catalogueModule, name)) return matchPresetKeys(keys, rows)
+        val present = rows.mapTo(HashSet()) { it.key }
+        return keys.filter { it in present }
     }
     var showPresets by remember { mutableStateOf(false) }
     // What the last group action did. Applying a group can select nothing at
@@ -410,31 +420,52 @@ fun LiveScreen(
     /**
      * The same for a catalogue whose modules do not name themselves. Blocking.
      *
-     * Hyundai, Kia, PSA and Mitsubishi. The model has to be chosen: nothing
-     * the car says gives it. See Fitting for how its modules are told apart.
+     * Hyundai, Kia, PSA, Mitsubishi and the rest that come as a pack. With no
+     * model chosen the car is recognised by which modules it has and what they
+     * answer. Models that share all of that are level; the first is taken, and
+     * the note names the others, whose values are the same ones. See Fitting.
      */
     fun detectPacked(c: Catalogue, d: Diagnostics) {
-        val model = settings.catalogueModel.takeIf { it in c.models }.orEmpty()
-        if (model.isEmpty()) {
-            detectNote = context.getString(R.string.live_detect_model_first)
-            return
+        // Recognising the model and then its modules asks some things twice.
+        val there = HashMap<Int, Boolean>()
+        val answers = HashMap<Pair<Int, Int>, Int?>()
+        val isThere = { address: Int -> there.getOrPut(address) { d.isThere(address) } }
+        val ask = { p: Packed, address: Int ->
+            val k = address to p.id
+            if (k !in answers) {
+                answers[k] = d.readWhole(p.request, address, timeoutMs = 600)?.let { it.size - p.header }
+            }
+            answers[k]
         }
-        val result = Fitting(c).find(
-            model,
-            Diagnostics.ENGINE,
-            isThere = { d.isThere(it) },
-            ask = { p, address -> d.readWhole(p.request, address, timeoutMs = 600)?.let { it.size - p.header } },
-            progress = { done, total -> detectDone = done; detectTotal = total },
-        )
+        val progress = { done: Int, total: Int -> detectDone = done; detectTotal = total }
+        val fitting = Fitting(c)
+        var model = settings.catalogueModel.takeIf { it in c.models }.orEmpty()
+        var others = emptyList<String>()
+        if (model.isEmpty()) {
+            val guesses = fitting.guess(isThere, ask, Fitting.yearOf(Session.vehicle?.vin), progress)
+            if (guesses.isEmpty()) {
+                detectNote = context.getString(R.string.live_detect_silent)
+                return
+            }
+            val level = guesses.filter { it.score == guesses.first().score }.map { it.model }
+            model = level.first()
+            others = level.drop(1)
+            settings.catalogueModel = model
+        }
+        val result = fitting.find(model, Fitting.ENGINES, isThere, ask, progress)
         val found = result.modules
         Session.modulesPresent = result.present
         detected = found
-        detectNote = context.getString(R.string.live_detect_done, result.present.size, found.size)
-        // PSA's engine is not at 7E0 but at 6A8.
-        val pick = found.keys.firstOrNull { Diagnostics.ENGINE in c.addressesByModule[it].orEmpty() }
-            ?: found.keys.firstOrNull { PSA_ENGINE in c.addressesByModule[it].orEmpty() }
-            ?: found.keys.firstOrNull()
-            ?: return
+        val done = context.getString(R.string.live_detect_done, result.present.size, found.size)
+        detectNote = if (others.isEmpty()) {
+            done
+        } else {
+            val named = others.take(4).joinToString(", ") + if (others.size > 4) "…" else ""
+            done + " " + context.getString(R.string.live_detect_level, model, named)
+        }
+        val pick = Fitting.ENGINES.filter { it in result.present }.firstNotNullOfOrNull { address ->
+            found.keys.firstOrNull { address in c.addressesByModule[it].orEmpty() }
+        } ?: found.keys.firstOrNull() ?: return
         settings.catalogueModule = pick
         settings.catalogueVariant = found.getValue(pick)
         answered = profiles.answered(profileVin, addressFor(pick))
@@ -761,7 +792,7 @@ fun LiveScreen(
                 apply(resolve(command.keys), resolve(command.always).toSet(), command.start, null)
             is Telemetry.Command.Preset -> {
                 val present = rows.map { it.key }.toSet()
-                val keys = matchPresetKeys(presets.load(settings.catalogueModule, command.name), rows)
+                val keys = presetKeys(command.name)
                     .filter { it in present }
                 apply(keys, presets.always(settings.catalogueModule, command.name), command.start, command.name)
             }
@@ -1357,10 +1388,8 @@ fun LiveScreen(
                                         // watch, not an addition to whatever was
                                         // left ticked from last time. Rows the
                                         // catalogue no longer has are dropped.
-                                        val keys = matchPresetKeys(
-                                            presets.load(settings.catalogueModule, name), rows,
-                                        )
                                         val present = rows.map { it.key }.toSet()
+                                        val keys = presetKeys(name)
                                         selected.clear()
                                         for (k in keys) if (k in present) selected[k] = Unit
                                         // Said out loud, because the quiet version
@@ -1592,7 +1621,6 @@ private fun LiveHeader(
     }
 }
 
-private const val PSA_ENGINE = 0x6A8
 
 /** What a run looks like: charts first, then every selected row as a number. */
 @Composable

@@ -98,7 +98,7 @@
     <string name="live_detect">Steuergeräte dieses Autos suchen</string>
     <string name="live_detect_busy">Frage Steuergerät %1$d von %2$d…</string>
     <string name="live_detect_done">%1$d Steuergeräte haben geantwortet, %2$d davon stehen im Katalog. Der Motor ist mit seiner Variante gewählt.</string>
-    <string name="live_detect_hint">Sucht, welche Steuergeräte des Katalogs dieses Fahrzeug hat. Die des VW-Konzerns und von Porsche nennen ihren Namen (F19E); bei Hyundai, Kia, PSA und Mitsubishi zuerst das Modell wählen, dann wird jedes Steuergerät an seinen Antworten erkannt. Scannen macht das selbst, wenn kein Steuergerät gewählt ist.</string>
+    <string name="live_detect_hint">Sucht, welche Steuergeräte des Katalogs dieses Fahrzeug hat. Die des VW-Konzerns und von Porsche nennen ihren Namen (F19E); bei den anderen werden Modell und Steuergeräte an ihren Antworten erkannt, oder am hier gewählten Modell. Scannen macht das selbst, wenn kein Steuergerät gewählt ist.</string>
     <string name="live_variant">Variante</string>
     <string name="live_variant_all">Alle Varianten dieses Moduls</string>
     <string name="live_variant_hint">Ein Markenkatalog enthält jede Steuergeräte-Konfiguration, die diese Marke je verbaut hat. Erst die Einschränkung auf eine Variante macht aus einer Liste von Tausenden eine lesbare.</string>
@@ -260,6 +260,7 @@
     <string name="catalogues_update">Update verfügbar</string>
     <string name="catalogues_profiles">Profile</string>
     <string name="catalogues_profiles_hint">Fertige Auswahlen, die dieser Katalog veröffentlicht. Beim Import erscheint sie unter Gruppen im Live-Bildschirm, beim zugehörigen Steuergerät.</string>
+    <string name="catalogues_profile_any">jeder passende Motor</string>
     <string name="catalogues_profile_taken">importiert</string>
     <string name="live_presets_imported">%1$d importiert</string>
     <string name="live_preset_applied">%1$d von %2$d Zeilen passen zu diesem Scan</string>
@@ -375,7 +376,8 @@
     <string name="telemetry_host_label">Telemetrie-Schnittstelle</string>
     <string name="telemetry_dropped">Verworfene Zeilen (langsamer Client)</string>
     <string name="telemetry_hint">Live-Werte gehen als JSON-Zeilen an jeden Client auf diesem Port, und ein Client kann eine Auswahl zurückschicken: Sie ersetzt die Auswahl im Live-Bildschirm, und ein laufender Stream wird damit neu deklariert, was ein paar Sekunden dauert. Dafür muss der Live-Bildschirm offen sein. Nur lesend, wie alles hier. Protokoll: docs/telemetry.md.</string>
-    <string name="live_detect_model_first">Zuerst das Modell wählen: Diese Fahrzeuge geben es nicht an. Danach werden die Steuergeräte dieses Modells gesucht.</string>
+    <string name="live_detect_level">Es könnte auch ein %2$s sein: Er hat dieselben Steuergeräte wie der %1$s. Bei einem anderen Fahrzeug das Modell wählen.</string>
+    <string name="live_detect_silent">Kein Steuergerät dieses Katalogs hat über CAN geantwortet. Fahrzeuge vor etwa 2008 nutzen oft die K-Leitung, die opendash nicht lesen kann.</string>
     <string name="faults_no_answer">Kein Steuergerät hat geantwortet. Das heißt nicht, dass es keine Fehler gibt: Zündung prüfen.</string>
     <string name="faults_current">Jetzt vorhanden</string>
     <string name="faults_permanent">Permanent</string>

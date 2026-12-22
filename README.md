@@ -112,8 +112,11 @@ P2103 was provoked by having an output stage report a fault.
   `22 E0 01` with thirty of them, a PSA or Mitsubishi one does the same with
   `21 <id>`. The request goes out once a lap and every row in its answer is
   filled from it, with the names of its states where it has them. These modules
-  do not say which they are, so with the model chosen each one is recognised by
-  which requests it answers.
+  do not say which they are, nor the car which model it is: both are recognised
+  by which addresses answer and which requests each one answers. Models that
+  have the same modules cannot be told apart, and the app says which they are.
+- **Takes recording groups for any engine.** A catalogue's `profiles.txt` can
+  carry a group with `module *`, offered on every module that has its rows.
 - Goes on after a lost link. A recording waits, reconnects and carries on in the
   same file; it ends by itself after twenty minutes without a reading.
 - Reads the whole identification block out of every module that answers: part

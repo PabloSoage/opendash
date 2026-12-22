@@ -102,7 +102,7 @@
     <string name="live_detect">Find this car\'s modules</string>
     <string name="live_detect_busy">Asking module %1$d of %2$d…</string>
     <string name="live_detect_done">%1$d modules answered, %2$d of them named in the catalogue. The engine is chosen with its variant.</string>
-    <string name="live_detect_hint">Finds which of the catalogue\'s modules this car has. VW group and Porsche modules give their own name (F19E); for Hyundai, Kia, PSA and Mitsubishi choose the model first, and each module is recognised by what it answers. Scan does this by itself when no module is chosen.</string>
+    <string name="live_detect_hint">Finds which of the catalogue\'s modules this car has. VW group and Porsche modules give their own name (F19E); in the others the model and each module are recognised by what they answer, or by the model chosen here. Scan does this by itself when no module is chosen.</string>
     <string name="live_variant">Variant</string>
     <string name="live_variant_all">All variants of this module</string>
     <string name="live_variant_hint">A brand catalogue is every module configuration the marque ever shipped. Narrowing to one variant is what turns a list of thousands into a list you can read.</string>
@@ -270,6 +270,7 @@
     <string name="catalogues_update">update available</string>
     <string name="catalogues_profiles">Profiles</string>
     <string name="catalogues_profiles_hint">Selections this catalogue publishes ready-made. Importing one puts it under Groups on the Live screen, against the module it belongs to.</string>
+    <string name="catalogues_profile_any">any engine it fits</string>
     <string name="catalogues_profile_taken">imported</string>
     <string name="live_presets_imported">%1$d imported</string>
     <string name="live_preset_applied">%1$d of %2$d rows matched this scan</string>
@@ -385,7 +386,8 @@
     <string name="telemetry_host_label">Telemetry interface</string>
     <string name="telemetry_dropped">Lines dropped (slow client)</string>
     <string name="telemetry_hint">Live values go out as JSON lines to any client on this port, and a client can send a selection back: it replaces the one on the live screen and a running stream is declared again with it, which takes a couple of seconds. The live screen has to be open for that. Read only, like everything else here. Protocol: docs/telemetry.md.</string>
-    <string name="live_detect_model_first">Choose the model first: these cars do not say which they are. Then the modules are looked for among that model\'s.</string>
+    <string name="live_detect_level">It could also be a %2$s: they have the same modules as the %1$s. Choose the model if it is another.</string>
+    <string name="live_detect_silent">No module of this catalogue answered on CAN. Cars from before about 2008 often use the K-line, which opendash cannot read.</string>
     <string name="faults_no_answer">No module answered. That is not the same as having no faults: check the ignition is on.</string>
     <string name="faults_current">Present now</string>
     <string name="faults_permanent">Permanent</string>
