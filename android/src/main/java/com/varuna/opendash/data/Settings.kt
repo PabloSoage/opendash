@@ -150,6 +150,9 @@ class Settings(val context: Context) {
      */
     var catalogueModel: String by pref(KEY_MODEL, prefs.getString(KEY_MODEL, null) ?: "") { it }
 
+    /** The catalogue last in use, opened again when the app starts. Empty for none. */
+    var catalogueBrand: String by pref(KEY_BRAND, prefs.getString(KEY_BRAND, null) ?: "") { it }
+
     /**
      * Keep the module, variant and model chosen for [brand], and bring back
      * what was chosen for [next]. One set of choices for every catalogue meant
@@ -170,6 +173,7 @@ class Settings(val context: Context) {
             catalogueVariant = prefs.getString("sel|$next|variant", null) ?: ""
             catalogueModel = prefs.getString("sel|$next|model", null) ?: ""
         }
+        catalogueBrand = next.orEmpty()
     }
 
     /**
@@ -250,6 +254,7 @@ class Settings(val context: Context) {
         const val KEY_TELEMETRY_PORT = "telemetry_port"
         const val KEY_TELEMETRY_HOST = "telemetry_host"
         const val KEY_MODULE = "catalogue_module"
+        const val KEY_BRAND = "catalogue_brand"
         const val KEY_MODEL = "catalogue_model"
         const val KEY_TREE = "recording_tree"
         const val KEY_GZIP = "compress_recordings"

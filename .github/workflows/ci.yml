@@ -52,4 +52,4 @@ jobs:
       # -Popendash.rust=false: no NDK and no cargo-ndk on the runner, and
       # nothing in the app loads the native library yet. What this job is for is
       # catching a Kotlin or resource break, and that still happens.
-      - run: gradle :android:assembleDebug -Popendash.rust=false --no-daemon
+      - run: gradle :android:testDebugUnitTest :android:assembleDebug -Popendash.rust=false --no-daemon

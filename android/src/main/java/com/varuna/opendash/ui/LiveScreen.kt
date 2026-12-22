@@ -1,6 +1,8 @@
 package com.varuna.opendash.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,6 +66,7 @@ import com.varuna.opendash.R
 import com.varuna.opendash.Session
 import com.varuna.opendash.data.CarProfile
 import com.varuna.opendash.data.Catalogue
+import com.varuna.opendash.data.Fitting
 import com.varuna.opendash.data.Monitor
 import com.varuna.opendash.data.Presets
 import com.varuna.opendash.data.PluginRepository
@@ -130,7 +133,10 @@ fun LiveScreen(
     // then a dead one.
     val selected = remember { mutableStateMapOf<String, Unit>() }
     var rows by remember { mutableStateOf<List<Item>>(emptyList()) }
-    var catalogue by remember { mutableStateOf<Catalogue?>(null) }
+    // Held by the session, so that going to look at the fault codes and back
+    // does not lose it, and so that the fault codes can be named with it.
+    val catalogue = Session.catalogue
+    var loading by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf("") }
     // On by default. The cost of a recording nobody wanted is 600 kB; the
     // cost of a drive nobody recorded is the drive.
@@ -239,7 +245,7 @@ fun LiveScreen(
 
     // What the last module sweep found: module -> the variant it named itself
     // (F19E). Picking one of these from the list takes its variant with it.
-    var detected by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var detected by Session::modulesFound
     var detecting by remember { mutableStateOf(false) }
     var detectDone by remember { mutableIntStateOf(0) }
     var detectTotal by remember { mutableIntStateOf(0) }
@@ -360,8 +366,25 @@ fun LiveScreen(
                 // Ask the way the catalogue numbers things. See Catalogue.uds.
                 if (c.uds) Session.diagnostics.uds = true
                 val address = addressFor(settings.catalogueModule)
-                val pool = c.parametersFor(settings.catalogueModule, settings.catalogueVariant)
-                    .filter { it.pid in 0..0xffff }
+                val all = c.parametersFor(settings.catalogueModule, settings.catalogueVariant)
+                val shared = all.mapNotNull { it.packed }
+                if (shared.isNotEmpty()) {
+                    val found = Session.diagnostics.probeWhole(shared, address) { done, total ->
+                        probeDone = done
+                        probeTotal = total
+                    }
+                    profiles.save(vin, address, shared.map { it.id }.toSet(), found)
+                    answered = found.keys
+                    widths = found
+                    // With no variant chosen, what it answered says which it is.
+                    if (settings.catalogueVariant.isEmpty()) {
+                        c.bestFit(c.variantsOf(settings.catalogueModule), found)?.let {
+                            settings.catalogueVariant = it.name
+                        }
+                    }
+                    return@guarded
+                }
+                val pool = all.filter { it.pid in 0..0xffff }
                 val ids = pool.map { it.pid }.distinct()
                 probeTotal = ids.size
                 val found = Session.diagnostics.probe(
@@ -385,6 +408,40 @@ fun LiveScreen(
     }
 
     /**
+     * The same for a catalogue whose modules do not name themselves. Blocking.
+     *
+     * Hyundai, Kia, PSA and Mitsubishi. The model has to be chosen: nothing
+     * the car says gives it. See Fitting for how its modules are told apart.
+     */
+    fun detectPacked(c: Catalogue, d: Diagnostics) {
+        val model = settings.catalogueModel.takeIf { it in c.models }.orEmpty()
+        if (model.isEmpty()) {
+            detectNote = context.getString(R.string.live_detect_model_first)
+            return
+        }
+        val result = Fitting(c).find(
+            model,
+            Diagnostics.ENGINE,
+            isThere = { d.isThere(it) },
+            ask = { p, address -> d.readWhole(p.request, address, timeoutMs = 600)?.let { it.size - p.header } },
+            progress = { done, total -> detectDone = done; detectTotal = total },
+        )
+        val found = result.modules
+        Session.modulesPresent = result.present
+        detected = found
+        detectNote = context.getString(R.string.live_detect_done, result.present.size, found.size)
+        // PSA's engine is not at 7E0 but at 6A8.
+        val pick = found.keys.firstOrNull { Diagnostics.ENGINE in c.addressesByModule[it].orEmpty() }
+            ?: found.keys.firstOrNull { PSA_ENGINE in c.addressesByModule[it].orEmpty() }
+            ?: found.keys.firstOrNull()
+            ?: return
+        settings.catalogueModule = pick
+        settings.catalogueVariant = found.getValue(pick)
+        answered = profiles.answered(profileVin, addressFor(pick))
+        widths = profiles.widths(profileVin, addressFor(pick))
+    }
+
+    /**
      * Find which of the catalogue's modules this car has, and in which variant.
      * Blocking.
      *
@@ -405,6 +462,11 @@ fun LiveScreen(
                 val d = Session.diagnostics
                 if (c.uds) d.uds = true
                 val vehicle = Session.vehicle ?: d.identify().also { Session.vehicle = it }
+                if (c.uds) d.uds = true
+                if (c.pack != null) {
+                    detectPacked(c, d)
+                    return@guarded
+                }
                 val engineOdx = vehicle.odx
                 var model = settings.catalogueModel.takeIf { it in c.models }.orEmpty()
                 if (model.isEmpty() && c.models.isNotEmpty()) {
@@ -419,15 +481,11 @@ fun LiveScreen(
                 val addresses = if (model.isEmpty()) {
                     (0x7E0..0x7E7).toList()
                 } else {
-                    // Only the powertrain pair for now: the channel lets through
-                    // replies on 0x7E8..0x7EF and the GM ranges (see
-                    // Recorded.filteredChannel and Sm3Client.worthKeeping), so a
-                    // VW group module answering on its request + 0x6A (0x7B0
-                    // for the A/C) is dropped before it arrives. Asking it would
-                    // be a quarter of a second of nothing per address.
+                    // The gateway's modules too, which answer on their request
+                    // + 0x6A: Sm3Client.listen opens the channel to them.
                     c.namedModules.filter { c.modelOf(it) == model }
                         .flatMap { c.addressesByModule[it].orEmpty() }
-                        .filter { it in 0x7E0..0x7E7 }
+                        .filter { it in 0x700..0x7E7 && it != Diagnostics.FUNCTIONAL }
                         .distinct()
                         .sorted()
                 }
@@ -441,7 +499,12 @@ fun LiveScreen(
                     } else {
                         d.readDataByIdentifier(0xF19E, address, timeoutMs = 250)
                             ?.let { Identifiers.text(it) }
-                    } ?: continue
+                    }
+                    if (odx == null) {
+                        // There, but with no name of its own to give.
+                        if (d.isThere(address)) present.add(address)
+                        continue
+                    }
                     present.add(address)
                     c.locate(odx, address, model)?.let { (module, variant) -> found[module] = variant }
                 }
@@ -459,7 +522,7 @@ fun LiveScreen(
             }
         } finally {
             detecting = false
-            detectDone = 0
+            detectDone = 0; detectTotal = 0
         }
     }
 
@@ -515,7 +578,7 @@ fun LiveScreen(
                         // an accelerator pedal at 798 %.
                         val byWidth =
                             if (widths.isEmpty()) kept
-                            else kept.filter { p -> widths[p.pid]?.let { it == p.bytes } ?: true }
+                            else kept.filter { p -> widths[p.pid]?.let { p.fits(it) } ?: true }
                         val pool = monitor.requestable(byWidth)
 
                         val byPid = pool.groupBy { it.pid }
@@ -815,22 +878,33 @@ fun LiveScreen(
                         FilterChip(
                             selected = catalogue == null,
                             enabled = !monitor.isRunning,
-                            onClick = { settings.switchCatalogue(catalogue?.brand, null); catalogue = null; forget() },
+                            onClick = { settings.switchCatalogue(catalogue?.brand, null); Session.use(null); forget() },
                             label = { Text(stringResource(R.string.live_catalogue_off)) },
                         )
                         installed.forEach { brand ->
                             FilterChip(
                                 selected = catalogue?.brand == brand,
-                                enabled = !monitor.isRunning,
+                                enabled = !monitor.isRunning && !loading,
                                 onClick = {
-                                    settings.switchCatalogue(catalogue?.brand, brand)
-                                    catalogue = plugins.load(brand, settings.catalogueLanguage)
-                                    forget()
+                                    // Off the main thread: a VW group catalogue
+                                    // takes seconds, and that was a frozen app.
+                                    loading = true
+                                    val language = settings.catalogueLanguage
+                                    thread {
+                                        val next = runCatching { plugins.load(brand, language) }.getOrNull()
+                                        view.post {
+                                            settings.switchCatalogue(catalogue?.brand, brand)
+                                            Session.use(next)
+                                            forget()
+                                            loading = false
+                                        }
+                                    }
                                 },
                                 label = { Text(brand) },
                             )
                         }
                     }
+                    if (loading) Hint(stringResource(R.string.state_working))
                     catalogue?.let { c ->
                         // Module first, variant second. A brand catalogue is every
                         // configuration the marque ever shipped, and offered as one
@@ -869,7 +943,9 @@ fun LiveScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    if (detecting) {
+                                    if (detecting && detectTotal == 0) {
+                                        stringResource(R.string.state_working)
+                                    } else if (detecting) {
                                         stringResource(R.string.live_detect_busy, detectDone + 1, detectTotal)
                                     } else {
                                         stringResource(R.string.live_detect)
@@ -901,8 +977,12 @@ fun LiveScreen(
                                 options = listOf("") + modules,
                                 render = { name ->
                                     if (name.isEmpty()) return@Combo noModule
+                                    // Without a name of its own a module is known by
+                                    // what it answered, and what shares its address
+                                    // is mostly the other engines' version of it.
+                                    val byAddress = c.pack == null || detected.isEmpty()
                                     val onThisCar = name in detected ||
-                                        c.addressesByModule[name].orEmpty().any { it in present }
+                                        byAddress && c.addressesByModule[name].orEmpty().any { it in present }
                                     (if (model.isEmpty()) name else c.shortName(name)) +
                                         (if (onThisCar) "  $here" else "")
                                 },
@@ -918,19 +998,20 @@ fun LiveScreen(
                         val variants = remember(c, module) { c.variantsOf(module) }
                         if (variants.size > 1) {
                             val allVariants = stringResource(R.string.live_variant_all)
+                            val whole = remember(c, module) { c.parametersFor(module).size }
                             Combo(
                                 label = stringResource(R.string.live_variant),
                                 value = settings.catalogueVariant,
                                 options = listOf("") + variants.map { it.name },
                                 render = { name ->
                                     if (name.isEmpty()) {
-                                        allVariants + "  (" + c.parametersFor(module).size + ")"
+                                        "$allVariants  ($whole)"
                                     } else {
                                         // The module name is repeated at the front
                                         // of every one of its variants; saying it
                                         // twice on one screen helps nobody.
                                         name.removePrefix(module).trim(' ', '-') + "  (" +
-                                            (variants.firstOrNull { it.name == name }?.keys?.size ?: 0) + ")"
+                                            (variants.firstOrNull { it.name == name }?.size ?: 0) + ")"
                                     }
                                 },
                                 onSelect = {
@@ -948,8 +1029,10 @@ fun LiveScreen(
                                 c.parametersFor(module, settings.catalogueVariant)
                             }
                             val askable =
-                                remember(pool) { pool.count { it.pid in 0..0xffff && it.bytes in 1..4 } }
-                            Hint(stringResource(R.string.live_coverage, askable, pool.size - askable))
+                                remember(pool) { pool.count { it.requestable } }
+                            if (askable < pool.size) {
+                                Hint(stringResource(R.string.live_coverage, askable, pool.size - askable))
+                            }
                             // How much the car's own answers actually cut, as
                             // both numbers. On its own a count of what is kept
                             // says nothing: 204 is either a filter working or a
@@ -957,7 +1040,7 @@ fun LiveScreen(
                             // and there is no telling which without the total.
                             val kept = remember(pool, answered) {
                                 answered?.let { known ->
-                                    c.keptTo(pool, known).count { it.pid in 0..0xffff && it.bytes in 1..4 }
+                                    c.keptTo(pool, known).count { it.requestable }
                                 }
                             }
                             // Asking the car which of them it has. The catalogue
@@ -989,7 +1072,14 @@ fun LiveScreen(
                                     ),
                                 )
                             }
-                            if (answered == null) Hint(stringResource(R.string.live_profile_hint))
+                            if (answered == null) {
+                                Hint(
+                                    stringResource(
+                                        if (c.pack == null) R.string.live_profile_hint
+                                        else R.string.live_profile_packed_hint,
+                                    ),
+                                )
+                            }
 
                             // What some other car of this kind answered, if the
                             // catalogue publishes it. This is what turns the
@@ -1502,6 +1592,8 @@ private fun LiveHeader(
     }
 }
 
+private const val PSA_ENGINE = 0x6A8
+
 /** What a run looks like: charts first, then every selected row as a number. */
 @Composable
 private fun WatchList(
@@ -1519,7 +1611,7 @@ private fun WatchList(
                 // Two charts titled the same thing, one at 102 and one at
                 // 128, is not a reading anybody can use.
                 val title = if (row.certain) row.name else row.name + "  " + row.identifier
-                ParameterChart(title, row.unit, series, monitor.tick)
+                ParameterChart(title, row.unit, series, monitor.tick, stateOf = row::stateOf)
             }
         }
         items(watched, key = { "value:" + it.key }) { row -> ValueRow(row, monitor) }
@@ -1666,7 +1758,10 @@ private fun PickList(
 @Composable
 private fun PickRow(row: Item, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        // The whole line, not only its box: this is done by the car, with a thumb.
+        modifier = Modifier.fillMaxWidth()
+            .toggleable(value = checked, role = Role.Checkbox, onValueChange = onChange)
+            .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Checkbox(checked = checked, onCheckedChange = onChange)
@@ -1745,6 +1840,7 @@ private fun ValueRow(row: Item, monitor: Monitor) {
                 // A bit is on or off. Printed as 1.00 next to an empty unit it
                 // reads like a measurement nobody could put a unit to, which is
                 // exactly how it reads on screen today.
+                row.stateOf(value) != null -> row.stateOf(value).orEmpty()
                 row.isFlag -> if (value != 0.0) stringResource(R.string.live_on)
                 else stringResource(R.string.live_off)
                 else -> String.format(Locale.ROOT, "%.2f", value)
@@ -1776,6 +1872,9 @@ private sealed class Item {
     /** A single bit of a packed byte: on or off, not a quantity. */
     open val isFlag: Boolean get() = false
 
+    /** What [value] is called, when it is a state with a name. */
+    open fun stateOf(value: Double): String? = null
+
     /** Names something the module drives rather than only measures. */
     open val commandable: Boolean get() = false
 
@@ -1804,7 +1903,9 @@ private sealed class Item {
         override val name = parameter.name
         override val unit = parameter.unit
         override val identifier =
-            String.format(Locale.ROOT, "0x%04X · service 0x22", parameter.pid)
+            if (parameter.packed != null) parameter.identifierText
+            else String.format(Locale.ROOT, "0x%04X · service 0x22", parameter.pid)
+        override fun stateOf(value: Double) = parameter.stateOf(value)
         override val isFlag = parameter.isFlag
         override val commandable = Actuation.isCommandable(parameter.name)
         override val controlStatus = Actuation.isControlStatus(parameter.pid)

@@ -77,4 +77,20 @@ class MultiReadTest {
         assertEquals("PID 6D.1", Pids.byId.getValue(0x6D)[1].identifier)
         assertEquals(11, Pids.width(0x6D))
     }
+
+    @Test
+    fun aPetrolEngineInTheStandardList() {
+        fun v(id: Int, sub: Int, data: String) = Pids.byId.getValue(id).first { it.sub == sub }.value(hex(data))!!
+        assertEquals(0.0, v(0x06, 0, "80"), 1e-9)
+        assertEquals(-100.0, v(0x07, 0, "00"), 1e-9)
+        assertEquals(10.0, v(0x0E, 0, "94"), 1e-9)
+        assertEquals(0.45, v(0x14, 0, "5A FF"), 1e-9)
+        assertEquals(1.0, v(0x34, 0, "80 00 80 00"), 1e-9)
+        assertEquals(0.0, v(0x34, 1, "80 00 80 00"), 1e-9)
+        assertEquals(-1.0, v(0x32, 0, "FF FC"), 1e-9)
+        assertEquals(1.0, v(0x44, 0, "80 00"), 1e-9)
+        assertEquals(12_345.6, v(0xA6, 0, "00 01 E2 40"), 1e-9)
+        assertEquals(Pids.standard.size, Pids.standard.map { it.key }.toSet().size)
+        for ((id, rows) in Pids.byId) assertEquals("width of %02X".format(id), 1, rows.map { it.bytes }.toSet().size)
+    }
 }

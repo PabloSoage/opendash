@@ -102,7 +102,20 @@ P2103 was provoked by having an output stage report a fault.
   two in one frame are the same instant.
 - **Reads standard OBD in batches.** Mode 01 takes six PIDs to a request, so
   twenty-five parameters are five requests and not twenty-five.
-- Reads readiness monitors and fault codes, stored and pending.
+- Reads readiness monitors and fault codes, stored, pending and permanent, from
+  every module that answers the broadcast.
+- **Reads the fault memory of each module**, with the text of each code when the
+  catalogue has it: `19 02` on UDS, `18 00 FF 00` on KWP2000, `A9 81` on GMLAN.
+  That is where body, brake and comfort faults are; standard OBD does not show
+  them.
+- **Reads answers that carry many values.** A Hyundai engine answers
+  `22 E0 01` with thirty of them, a PSA or Mitsubishi one does the same with
+  `21 <id>`. The request goes out once a lap and every row in its answer is
+  filled from it, with the names of its states where it has them. These modules
+  do not say which they are, so with the model chosen each one is recognised by
+  which requests it answers.
+- Goes on after a lost link. A recording waits, reconnects and carries on in the
+  same file; it ends by itself after twenty minutes without a reading.
 - Reads the whole identification block out of every module that answers: part
   numbers, alpha codes, programming date, traceability number, broadcast code.
 - Sends every live value to another machine as JSON lines on port 35001, and
@@ -123,6 +136,7 @@ It never writes to a module. See [Only reading](#only-reading).
 
 ## What it does not do yet
 
+- **Clear fault codes, on any make.** Service `14` and OBD mode `04` are writes.
 - **Command anything to speak of.** The gate and the device-lock prompt exist;
   behind them is one known output, and it works: the EGR valve, CPID `0x1C`,
   commanded at the car with the air flow falling from 9.33 to 4.45 g/s at a
@@ -240,7 +254,8 @@ The app cannot write to a module, and that is enforced rather than intended:
 
 ```kotlin
 private val readServices = setOf(0x01, 0x02, 0x03, 0x06, 0x07, 0x09,
-                                 0x19, 0x1A, 0x22, 0x2C, 0xAA, 0x3E, 0xA9, 0x20)
+                                 0x0A, 0x18, 0x19, 0x1A, 0x21, 0x22, 0x2C, 0xAA,
+                                 0x3E, 0xA9, 0x20)
 ```
 
 `0x2E` WriteDataByIdentifier, `0x2F` InputOutputControl, `0x31` RoutineControl,
@@ -390,9 +405,13 @@ the manufacturers' own diagnostic software:
 They are **not** distributed here; the data belongs to each manufacturer. If you
 have the software you can generate your own. Only the GDS2 catalogues have been
 used against a car — an Astra J, below. The others load and read like any
-catalogue, but no car of those makes has been connected yet. The Scanmatik
-ones hold few parameters in this format, because most of their identifiers
-pack several values into one answer, or are read over K-line or 29-bit CAN.
+catalogue, but no car of those makes has been connected yet. For Hyundai, Kia,
+Mitsubishi and PSA a catalogue carries an *ECU pack* (`ecus.tsv.gz`,
+`ecus.pack`, `fitted.tsv.gz`; the format is in `data/EcuPack.kt`), because
+`parameters.tsv` can only name values that are a whole answer. The packs have
+been read against simulated modules only. K-line and 29-bit CAN are not
+covered, which leaves out older cars of all four and most of the other
+Scanmatik brands.
 
 Installs are per brand and not per model, because that is the shape of the
 source data. GDS2 organises by module configuration, not by car: the 221

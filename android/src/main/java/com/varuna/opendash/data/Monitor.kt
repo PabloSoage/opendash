@@ -179,6 +179,8 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
          */
         val did: Int? = null,
         val module: Int = Diagnostics.ENGINE,
+        /** Set when the value is a piece of an answer it shares. See [PackedPoll]. */
+        val packed: Packed? = null,
         val request: () -> Double?,
     )
 
@@ -214,7 +216,7 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
 
     /** The same filter over any subset, which is how a module's list is built. */
     fun requestable(parameters: List<Catalogue.Parameter>): List<Catalogue.Parameter> =
-        parameters.filter { it.pid in 0..0xffff && it.bytes in 1..4 }
+        parameters.filter { it.requestable }
 
     fun notRequestable(catalogue: Catalogue): Int =
         catalogue.parameters.size - requestable(catalogue).size
@@ -230,6 +232,11 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
         module: Int = Diagnostics.ENGINE,
         uds: Boolean = false,
     ): List<Target> = params.map { p ->
+        if (p.packed != null) {
+            return@map Target(p.rowKey, p.name, p.unit, p.identifierText, module = module, packed = p.packed) {
+                Session.diagnostics.readWhole(p.packed.request, module)?.let { p.packed.decode(it) }
+            }
+        }
         val fromBytes: (ByteArray) -> Double? = { raw ->
             if (raw.size < p.bytes) {
                 null
@@ -693,94 +700,173 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
         recordedRows = 0
         holdTheLink()
         Telemetry.state(true, targets.map { it.key }, 0)
-        worker = thread(name = "monitor", isDaemon = true) {
-            val misses = HashMap<String, Int>()
-            var readings = 0
+        // Started after [worker] is set, because the loop asks whether it still is
+        // the run in progress: one that was stopped while waiting for the link
+        // must not carry on inside the next, nor close its file.
+        val run = thread(name = "monitor", isDaemon = true, start = false) {
+            fun isRunning() = isRunning && worker === Thread.currentThread()
+            try {
+                val misses = HashMap<String, Int>()
+                var readings = 0
+                // When a row that went quiet is asked again.
+                val retryAt = HashMap<String, Long>()
+                var everHeard = false
+                val startedAt = System.currentTimeMillis()
+                var lastReadingAt = startedAt
 
-            fun alive(t: Target) = (misses[t.key] ?: 0) < GIVE_UP_AFTER
+                // A row that misses three times is set aside, not dropped. It used
+                // to be dropped for the rest of the run, and with every row set
+                // aside the run ended: a second and a half of lost Wi-Fi was enough
+                // to lose the rest of a drive.
+                fun alive(t: Target) = (misses[t.key] ?: 0) < GIVE_UP_AFTER ||
+                    System.currentTimeMillis() >= (retryAt[t.key] ?: 0L)
 
-            /** One answer, or the absence of one, booked the same way either way. */
-            fun record(t: Target, v: Double?) {
-                if (v == null) {
-                    val n = (misses[t.key] ?: 0) + 1
-                    misses[t.key] = n
-                    if (n >= GIVE_UP_AFTER) silent[t.key] = true
-                } else {
-                    misses[t.key] = 0
-                    silent.remove(t.key)
-                    values[t.key] = v
-                    series.getOrPut(t.key) { Series() }.add(v)
-                    recorder?.add(t.name, t.identifier, t.unit, v)
-                    Telemetry.sample(t.name, t.identifier, t.unit, v)
-                    readings++
+                /** One answer, or the absence of one, booked the same way either way. */
+                fun record(t: Target, v: Double?) {
+                    if (v == null) {
+                        val n = (misses[t.key] ?: 0) + 1
+                        misses[t.key] = n
+                        if (n >= GIVE_UP_AFTER) {
+                            silent[t.key] = true
+                            retryAt[t.key] = System.currentTimeMillis() +
+                                minOf(RETRY_SILENT_MS * (n - GIVE_UP_AFTER + 1), RETRY_SILENT_MAX_MS)
+                        }
+                    } else {
+                        misses[t.key] = 0
+                        silent.remove(t.key)
+                        values[t.key] = v
+                        series.getOrPut(t.key) { Series() }.add(v)
+                        recorder?.add(t.name, t.identifier, t.unit, v)
+                        Telemetry.sample(t.name, t.identifier, t.unit, v)
+                        readings++
+                    }
                 }
-            }
 
-            // Split once, not every lap. What can go six to a request goes
-            // there, what can go eight to a `22` goes there, and the rest keeps
-            // the one-at-a-time path it always had.
-            val batched = targets.filter { it.batchPid != null && it.decode != null }
-            val byDid = targets.filter { it.batchPid == null && it.did != null && it.decode != null }
-            val singly = targets.filter { it !in batched && it !in byDid }
-            val poll = DidPoll()
-
-            while (isRunning) {
-                val lapStart = System.currentTimeMillis()
-                readings = 0
-
-                // Distinct PIDs: 6D is three rows and one PID, asked once.
-                val pids = batched.filter(::alive).map { it.batchPid!! }.distinct()
-                for (chunk in pids.chunked(MODE01_BATCH)) {
-                    if (!isRunning) break
-                    val answers = try {
-                        Session.diagnostics.mode01Batch(chunk)
+                // Split once, not every lap. What can go six to a request goes
+                // there, what can go eight to a `22` goes there, and the rest keeps
+                // the one-at-a-time path it always had.
+                val batched = targets.filter { it.batchPid != null && it.decode != null }
+                val byDid = targets.filter { it.batchPid == null && it.did != null && it.decode != null }
+                val packed = targets.filter { it.packed != null }
+                val singly = targets.filter { it.batchPid == null && it.did == null && it.packed == null }
+                val poll = DidPoll()
+                val packedPoll = PackedPoll { module, request ->
+                    try {
+                        Session.diagnostics.readWhole(request, module)
                     } catch (_: Exception) {
-                        emptyMap()
+                        null
                     }
-                    for (t in batched) {
-                        if (t.batchPid !in chunk) continue
-                        val raw = answers[t.batchPid]
-                        record(t, if (raw == null) null else t.decode!!(raw))
-                    }
-                    val gap = settings.pollIntervalMs.toLong()
-                    if (gap > 0) Thread.sleep(gap)
                 }
 
-                if (byDid.isNotEmpty() && isRunning) {
-                    poll.lap(byDid.filter(::alive), { isRunning }) { t, v -> record(t, v) }
-                    val gap = settings.pollIntervalMs.toLong()
-                    if (gap > 0) Thread.sleep(gap)
-                }
+                while (isRunning()) {
+                    val lapStart = System.currentTimeMillis()
+                    readings = 0
 
-                for (t in singly) {
-                    if (!isRunning) break
-                    if (!alive(t)) continue
-                    record(
-                        t,
-                        try {
-                            t.request()
+                    // Distinct PIDs: 6D is three rows and one PID, asked once.
+                    val pids = batched.filter(::alive).map { it.batchPid!! }.distinct()
+                    for (chunk in pids.chunked(MODE01_BATCH)) {
+                        if (!isRunning()) break
+                        val answers = try {
+                            Session.diagnostics.mode01Batch(chunk)
                         } catch (_: Exception) {
-                            null
-                        },
-                    )
-                    val gap = settings.pollIntervalMs.toLong()
-                    if (gap > 0) Thread.sleep(gap)
-                }
+                            emptyMap()
+                        }
+                        for (t in batched) {
+                            if (t.batchPid !in chunk) continue
+                            val raw = answers[t.batchPid]
+                            record(t, if (raw == null) null else t.decode!!(raw))
+                        }
+                        val gap = settings.pollIntervalMs.toLong()
+                        if (gap > 0) Thread.sleep(gap)
+                    }
 
-                val elapsed = (System.currentTimeMillis() - lapStart).coerceAtLeast(1)
-                rate = (readings * 1000L / elapsed).toInt()
-                writeMarks()
-                recordedRows = recorder?.rows ?: 0
-                postStatus(System.currentTimeMillis())
-                tick++
-                // Everything in the rotation went quiet: stop hammering the bus.
-                if (readings == 0 && targets.none(::alive)) break
+                    if (byDid.isNotEmpty() && isRunning()) {
+                        poll.lap(byDid.filter(::alive), { isRunning() }) { t, v -> record(t, v) }
+                        val gap = settings.pollIntervalMs.toLong()
+                        if (gap > 0) Thread.sleep(gap)
+                    }
+
+                    if (packed.isNotEmpty() && isRunning()) {
+                        packedPoll.lap(packed.filter(::alive), { isRunning() }) { t, v -> record(t, v) }
+                        val gap = settings.pollIntervalMs.toLong()
+                        if (gap > 0) Thread.sleep(gap)
+                    }
+
+                    for (t in singly) {
+                        if (!isRunning()) break
+                        if (!alive(t)) continue
+                        record(
+                            t,
+                            try {
+                                t.request()
+                            } catch (_: Exception) {
+                                null
+                            },
+                        )
+                        val gap = settings.pollIntervalMs.toLong()
+                        if (gap > 0) Thread.sleep(gap)
+                    }
+
+                    val elapsed = (System.currentTimeMillis() - lapStart).coerceAtLeast(1)
+                    rate = (readings * 1000L / elapsed).toInt()
+                    writeMarks()
+                    recordedRows = recorder?.rows ?: 0
+                    recordingName = recorder?.name
+                    recorder?.lastFailure?.let { lastError = it }
+                    val now = System.currentTimeMillis()
+                    postStatus(now)
+                    tick++
+                    if (readings > 0) {
+                        everHeard = true
+                        lastReadingAt = now
+                        continue
+                    }
+                    if (!isRunning()) break
+
+                    // A lap with nothing in it. The same two rules as a stream: get
+                    // the link back if that is what went, and end on time without a
+                    // reading, not on a count of misses. An engine switched off to
+                    // fill the tank comes back, and the file should still be open.
+                    val silentFor = now - lastReadingAt
+                    val limit = if (everHeard) GIVE_UP_SILENT_MS else NOTHING_AT_ALL_MS
+                    if (silentFor > limit) {
+                        lastError = if (everHeard) {
+                            "nothing from the car for " + (GIVE_UP_SILENT_MS / 60_000) + " minutes; the recording is closed"
+                        } else {
+                            "none of the selected parameters was answered"
+                        }
+                        break
+                    }
+                    if (!Session.linkIsUp()) {
+                        lastError = "the link went away; getting it back"
+                        val back = reopenLink { System.currentTimeMillis() - lastReadingAt > limit }
+                        if (back) {
+                            misses.clear()
+                            retryAt.clear()
+                        }
+                    } else {
+                        // Everything is set aside until its next turn: this is the
+                        // pause between turns, not a spin.
+                        Thread.sleep(IDLE_LAP_MS)
+                    }
+                }
+            } catch (_: InterruptedException) {
+                // Stopped while waiting.
+            } catch (e: Exception) {
+                lastError = e.message ?: e.javaClass.simpleName
+            } finally {
+                // Whatever ended it, the file is closed and the locks go back.
+                // Unless it was [stop], which has already done it.
+                if (worker === Thread.currentThread()) {
+                    closeRecorder()
+                    letGo()
+                    isRunning = false
+                    Telemetry.state(false, emptyList(), 0)
+                }
             }
-            closeRecorder()
-            letGo()
-            isRunning = false
-            Telemetry.state(false, emptyList(), 0)
         }
+        worker = run
+        run.start()
     }
 
     /** The worker [stop] let go of, until it has finished closing the stream. */
@@ -826,6 +912,16 @@ class Monitor(private val settings: Settings, private val store: RecordingStore)
 
     companion object {
         const val GIVE_UP_AFTER = 3
+
+        /** A row set aside is asked again after this long, then twice, up to a minute. */
+        const val RETRY_SILENT_MS = 5_000L
+        const val RETRY_SILENT_MAX_MS = 60_000L
+
+        /** How long a run that has never had an answer is worth keeping going. */
+        const val NOTHING_AT_ALL_MS = 15_000L
+
+        /** The pause after a lap that read nothing. */
+        const val IDLE_LAP_MS = 200L
 
         /** How a mark is written: a parameter of its own, so it charts as one. */
         const val MARKER = "Marker"

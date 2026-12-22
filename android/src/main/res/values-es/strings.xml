@@ -77,6 +77,7 @@
     <string name="live_profile">Preguntar al coche</string>
     <string name="live_profile_busy">Preguntando… %1$d de %2$d</string>
     <string name="live_profile_only">Solo lo de este coche (%1$d de %2$d)</string>
+    <string name="live_profile_packed_hint">Le pide al módulo cada una de sus respuestas una vez y se queda con lo que tiene. Muchos valores comparten respuesta, así que son segundos. Si hay varias variantes y ninguna elegida, además escoge la que encaja.</string>
     <string name="live_profile_hint">El catálogo describe todas las configuraciones que la marca llegó a montar y no puede decir cuál es ésta: los paquetes de GDS2 no traen tabla de modelo a variante. Preguntarle al módulo qué identificadores tiene cuesta unos minutos una vez y se recuerda por vehículo.</string>
     <string name="live_selected">%1$d de %2$d seleccionados</string>
     <string name="live_chart_limit">Gráficas a la vez: %1$d</string>
@@ -97,7 +98,7 @@
     <string name="live_detect">Buscar los módulos de este coche</string>
     <string name="live_detect_busy">Preguntando al módulo %1$d de %2$d…</string>
     <string name="live_detect_done">Han contestado %1$d módulos, %2$d de ellos con nombre en el catálogo. Queda elegido el motor con su variante.</string>
-    <string name="live_detect_hint">A cada módulo se le pregunta su propio nombre (F19E), que elige el módulo y su variante como hace la herramienta de fábrica. El modelo sale de la lista de arriba o del VIN. Escanear lo hace solo si no hay módulo elegido.</string>
+    <string name="live_detect_hint">Busca cuáles de los módulos del catálogo tiene este coche. Los del grupo VW y Porsche dan su propio nombre (F19E); en Hyundai, Kia, PSA y Mitsubishi elige antes el modelo, y cada módulo se reconoce por lo que contesta. Escanear lo hace solo si no hay módulo elegido.</string>
     <string name="live_variant">Variante</string>
     <string name="live_variant_all">Todas las variantes de este módulo</string>
     <string name="live_variant_hint">Un catálogo de marca es toda configuración de centralita que esa marca haya montado. Elegir una variante es lo que convierte una lista de miles en una que se puede leer.</string>
@@ -113,10 +114,10 @@
     <string name="health_diesel">Encendido por compresión</string>
     <string name="health_petrol">Encendido por chispa</string>
     <string name="faults">Códigos de avería</string>
-    <string name="faults_none">Sin códigos almacenados ni pendientes.</string>
+    <string name="faults_none">Los módulos que han contestado no tienen códigos.</string>
     <string name="faults_stored">Almacenado</string>
     <string name="faults_pending">Pendiente</string>
-    <string name="faults_hint">Un código pendiente se ha visto una vez, pero no las suficientes para encender el testigo. OpenDash lee códigos; no los borra.</string>
+    <string name="faults_hint">Un código pendiente se ha visto una vez, pero no las suficientes para encender el testigo. Uno permanente solo se va cuando el propio coche comprueba la reparación. OpenDash lee códigos; no los borra.</string>
     <string name="monitors">Monitores de disponibilidad</string>
     <string name="monitors_all_complete">Todos los monitores soportados han terminado</string>
     <string name="monitors_pending">Algunos monitores no han terminado desde el último borrado</string>
@@ -374,4 +375,15 @@
     <string name="telemetry_host_label">Interfaz de telemetría</string>
     <string name="telemetry_dropped">Líneas descartadas (cliente lento)</string>
     <string name="telemetry_hint">Los valores en vivo salen como líneas JSON hacia cualquier cliente en este puerto, y el cliente puede devolver una selección: sustituye a la de la pantalla en vivo y, si hay un flujo en marcha, se vuelve a declarar con ella, lo que tarda un par de segundos. Para eso la pantalla en vivo tiene que estar abierta. Solo lectura, como todo lo demás. Protocolo: docs/telemetry.md.</string>
+    <string name="live_detect_model_first">Elige antes el modelo: estos coches no dicen cuál son. Después se buscan los módulos entre los de ese modelo.</string>
+    <string name="faults_no_answer">No ha contestado ningún módulo. No es lo mismo que no tener averías: comprueba que el contacto está puesto.</string>
+    <string name="faults_current">Presente ahora</string>
+    <string name="faults_permanent">Permanente</string>
+    <string name="faults_modules">Memoria de averías de cada módulo</string>
+    <string name="faults_modules_read">Leer todos los módulos</string>
+    <string name="faults_modules_hint">Pide a cada módulo su propia lista, donde están las averías de carrocería, frenos y confort que OBD no enseña. Con un catálogo elegido en la pantalla en vivo, se pregunta a sus módulos y se muestran sus textos.</string>
+    <string name="faults_modules_busy">Módulo %1$s, %2$d de %3$d…</string>
+    <string name="faults_modules_summary">Han contestado %1$d módulos, %2$d códigos.</string>
+    <string name="faults_module_clean">Sin códigos</string>
+    <string name="faults_module_refused">Contesta, pero no da su lista de esta forma</string>
 </resources>

@@ -77,6 +77,7 @@
     <string name="live_profile">Das Auto fragen</string>
     <string name="live_profile_busy">Frage… %1$d von %2$d</string>
     <string name="live_profile_only">Nur von diesem Auto (%1$d von %2$d)</string>
+    <string name="live_profile_packed_hint">Fragt das Steuergerät einmal nach jeder seiner Antworten und behält, was es hat. Viele Werte teilen sich eine Antwort, daher dauert es Sekunden. Gibt es mehrere Varianten und ist keine gewählt, wird auch die passende gewählt.</string>
     <string name="live_profile_hint">Der Katalog beschreibt jede Konfiguration, die die Marke je gebaut hat, und kann nicht sagen, welche hier steht: die GDS2-Pakete enthalten keine Zuordnung von Modell zu Variante. Das Modul zu fragen, welche Kennungen es hat, dauert einmalig ein paar Minuten und wird je Fahrzeug gemerkt.</string>
     <string name="live_selected">%1$d von %2$d ausgewählt</string>
     <string name="live_chart_limit">Diagramme gleichzeitig: %1$d</string>
@@ -97,7 +98,7 @@
     <string name="live_detect">Steuergeräte dieses Autos suchen</string>
     <string name="live_detect_busy">Frage Steuergerät %1$d von %2$d…</string>
     <string name="live_detect_done">%1$d Steuergeräte haben geantwortet, %2$d davon stehen im Katalog. Der Motor ist mit seiner Variante gewählt.</string>
-    <string name="live_detect_hint">Jedes Steuergerät wird nach seinem eigenen Namen (F19E) gefragt; der wählt Steuergerät und Variante wie das Werkstattgerät. Das Modell kommt aus der Liste oben oder aus der FIN. Scannen tut das selbst, wenn kein Steuergerät gewählt ist.</string>
+    <string name="live_detect_hint">Sucht, welche Steuergeräte des Katalogs dieses Fahrzeug hat. Die des VW-Konzerns und von Porsche nennen ihren Namen (F19E); bei Hyundai, Kia, PSA und Mitsubishi zuerst das Modell wählen, dann wird jedes Steuergerät an seinen Antworten erkannt. Scannen macht das selbst, wenn kein Steuergerät gewählt ist.</string>
     <string name="live_variant">Variante</string>
     <string name="live_variant_all">Alle Varianten dieses Moduls</string>
     <string name="live_variant_hint">Ein Markenkatalog enthält jede Steuergeräte-Konfiguration, die diese Marke je verbaut hat. Erst die Einschränkung auf eine Variante macht aus einer Liste von Tausenden eine lesbare.</string>
@@ -113,10 +114,10 @@
     <string name="health_diesel">Selbstzündung</string>
     <string name="health_petrol">Fremdzündung</string>
     <string name="faults">Fehlercodes</string>
-    <string name="faults_none">Keine gespeicherten oder anstehenden Codes.</string>
+    <string name="faults_none">Die antwortenden Steuergeräte haben keine Codes.</string>
     <string name="faults_stored">Gespeichert</string>
     <string name="faults_pending">Anstehend</string>
-    <string name="faults_hint">Ein anstehender Code wurde einmal gesehen, aber nicht oft genug für die Kontrollleuchte. OpenDash liest Codes; es löscht sie nicht.</string>
+    <string name="faults_hint">Ein vorläufiger Code wurde einmal gesehen, aber nicht oft genug für die Warnleuchte. Ein permanenter verschwindet erst, wenn das Fahrzeug die Reparatur selbst geprüft hat. OpenDash liest Codes; es löscht sie nicht.</string>
     <string name="monitors">Bereitschaftstests</string>
     <string name="monitors_all_complete">Alle unterstützten Tests sind abgeschlossen</string>
     <string name="monitors_pending">Einige Tests sind seit dem letzten Löschen nicht abgeschlossen</string>
@@ -374,4 +375,15 @@
     <string name="telemetry_host_label">Telemetrie-Schnittstelle</string>
     <string name="telemetry_dropped">Verworfene Zeilen (langsamer Client)</string>
     <string name="telemetry_hint">Live-Werte gehen als JSON-Zeilen an jeden Client auf diesem Port, und ein Client kann eine Auswahl zurückschicken: Sie ersetzt die Auswahl im Live-Bildschirm, und ein laufender Stream wird damit neu deklariert, was ein paar Sekunden dauert. Dafür muss der Live-Bildschirm offen sein. Nur lesend, wie alles hier. Protokoll: docs/telemetry.md.</string>
+    <string name="live_detect_model_first">Zuerst das Modell wählen: Diese Fahrzeuge geben es nicht an. Danach werden die Steuergeräte dieses Modells gesucht.</string>
+    <string name="faults_no_answer">Kein Steuergerät hat geantwortet. Das heißt nicht, dass es keine Fehler gibt: Zündung prüfen.</string>
+    <string name="faults_current">Jetzt vorhanden</string>
+    <string name="faults_permanent">Permanent</string>
+    <string name="faults_modules">Fehlerspeicher jedes Steuergeräts</string>
+    <string name="faults_modules_read">Alle Steuergeräte lesen</string>
+    <string name="faults_modules_hint">Fragt jedes Steuergerät nach seiner eigenen Liste mit den Karosserie-, Brems- und Komfortfehlern, die OBD nicht zeigt. Mit einem im Live-Bildschirm gewählten Katalog werden dessen Steuergeräte gefragt und dessen Texte gezeigt.</string>
+    <string name="faults_modules_busy">Steuergerät %1$s, %2$d von %3$d…</string>
+    <string name="faults_modules_summary">%1$d Steuergeräte haben geantwortet, %2$d Codes.</string>
+    <string name="faults_module_clean">Keine Codes</string>
+    <string name="faults_module_refused">Antwortet, gibt die Liste aber nicht auf diese Weise</string>
 </resources>

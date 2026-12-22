@@ -231,12 +231,22 @@ class Sm3Client(
      * Carrying one forward is what would make the next request read the
      * previous answer, and a battery that reads 0.640 V is what that looks
      * like from the outside.
+     *
+     * With [untilFrame] it returns as soon as there is a frame to look at,
+     * [timeoutMs] then being only how long to wait for the first.
      */
-    fun receive(timeoutMs: Long): Int = lock.withLock {
+    fun receive(timeoutMs: Long, untilFrame: Boolean = false): Int = lock.withLock {
+        lastUsed = System.currentTimeMillis()
         if (output == null) return 0
         val before = stashed
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
+            // Somebody waiting for an answer wants it when it is here, not at
+            // the end of the slice: with the wait fixed at 50 ms, a request the
+            // engine answers in 12 took 50, and a segmented one 100 or more.
+            // What has already been read is taken with it, so a burst still
+            // comes out whole.
+            if (untilFrame && received.isNotEmpty() && !messageWaiting()) break
             val msg = nextMessage(deadline) ?: break
             if (msg.op == OP_FRAMES) {
                 for (f in framesIn(msg.data)) {
@@ -390,6 +400,7 @@ class Sm3Client(
      * stealing each other's replies.
      */
     private fun exchangeLocked(message: ByteArray, timeoutMs: Long): Frame.Message? {
+        lastUsed = System.currentTimeMillis()
         val out = output ?: throw IOException("not connected")
         try {
             out.write(message)
@@ -416,6 +427,16 @@ class Sm3Client(
             return msg
         }
     }
+
+    /** Whether the buffer already holds a whole message. */
+    private fun messageWaiting(): Boolean {
+        if (used < Frame.HEADER) return false
+        val size = Frame.sizeAt(buffer, 0) ?: return true
+        return used >= size
+    }
+
+    /** When somebody last asked or read, which is what keeps the drain away. */
+    @Volatile private var lastUsed = 0L
 
     /** Take the next whole message out of the buffer, filling it as needed. */
     private fun nextMessage(deadline: Long): Frame.Message? {
@@ -590,7 +611,10 @@ class Sm3Client(
         drainThread = kotlin.concurrent.thread(name = "sm3-drain", isDaemon = true) {
             while (drainRunning) {
                 try {
-                    if (lock.tryLock()) {
+                    // Not while a request is being waited for. Between two reads
+                    // of that wait the lock is free for an instant, and taking
+                    // it there held the answer back for a whole drain slice.
+                    if (System.currentTimeMillis() - lastUsed > IDLE_MS && lock.tryLock()) {
                         try {
                             if (output != null) {
                                 val deadline = System.currentTimeMillis() + DRAIN_SLICE_MS
@@ -628,6 +652,9 @@ class Sm3Client(
          * eager, and it only ever runs when nothing else holds the lock.
          */
         private const val DRAIN_SLICE_MS = 20L
+
+        /** Nobody has touched the socket for this long: the drain may. */
+        private const val IDLE_MS = 100L
 
         private const val READ_SLICE_MS = 10
 

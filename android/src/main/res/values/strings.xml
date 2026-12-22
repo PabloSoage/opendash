@@ -81,6 +81,7 @@
     <string name="live_profile">Ask this car</string>
     <string name="live_profile_busy">Asking… %1$d of %2$d</string>
     <string name="live_profile_only">Only what this car has (%1$d of %2$d)</string>
+    <string name="live_profile_packed_hint">Asks the module for each of its answers once and keeps what it has. Many values share an answer, so it takes seconds. With several variants listed and none chosen, it also picks the one that fits.</string>
     <string name="live_profile_hint">The catalogue describes every configuration the marque ever shipped and cannot say which one this is — the GDS2 packages carry no model-to-variant table. Asking the module which identifiers it has takes a few minutes once and is remembered per vehicle.</string>
     <string name="live_selected">%1$d of %2$d selected</string>
     <string name="live_chart_limit">Charts shown at once: %1$d</string>
@@ -101,7 +102,7 @@
     <string name="live_detect">Find this car\'s modules</string>
     <string name="live_detect_busy">Asking module %1$d of %2$d…</string>
     <string name="live_detect_done">%1$d modules answered, %2$d of them named in the catalogue. The engine is chosen with its variant.</string>
-    <string name="live_detect_hint">Each module is asked for its own name (F19E), which picks the module and its variant as the factory tool does. The model comes from the list above or from the VIN. Scan does this by itself when no module is chosen.</string>
+    <string name="live_detect_hint">Finds which of the catalogue\'s modules this car has. VW group and Porsche modules give their own name (F19E); for Hyundai, Kia, PSA and Mitsubishi choose the model first, and each module is recognised by what it answers. Scan does this by itself when no module is chosen.</string>
     <string name="live_variant">Variant</string>
     <string name="live_variant_all">All variants of this module</string>
     <string name="live_variant_hint">A brand catalogue is every module configuration the marque ever shipped. Narrowing to one variant is what turns a list of thousands into a list you can read.</string>
@@ -118,10 +119,10 @@
     <string name="health_diesel">Compression ignition</string>
     <string name="health_petrol">Spark ignition</string>
     <string name="faults">Fault codes</string>
-    <string name="faults_none">No stored or pending codes.</string>
+    <string name="faults_none">The modules that answered have no codes.</string>
     <string name="faults_stored">Stored</string>
     <string name="faults_pending">Pending</string>
-    <string name="faults_hint">A pending code has been seen once but not often enough to light the lamp. OpenDash reads codes; it does not clear them.</string>
+    <string name="faults_hint">A pending code has been seen once but not often enough to light the lamp. A permanent one goes only when the car itself has checked the repair. OpenDash reads codes; it does not clear them.</string>
     <string name="monitors">Readiness monitors</string>
     <string name="monitors_all_complete">All supported monitors have completed</string>
     <string name="monitors_pending">Some monitors have not completed since the last reset</string>
@@ -384,4 +385,15 @@
     <string name="telemetry_host_label">Telemetry interface</string>
     <string name="telemetry_dropped">Lines dropped (slow client)</string>
     <string name="telemetry_hint">Live values go out as JSON lines to any client on this port, and a client can send a selection back: it replaces the one on the live screen and a running stream is declared again with it, which takes a couple of seconds. The live screen has to be open for that. Read only, like everything else here. Protocol: docs/telemetry.md.</string>
+    <string name="live_detect_model_first">Choose the model first: these cars do not say which they are. Then the modules are looked for among that model\'s.</string>
+    <string name="faults_no_answer">No module answered. That is not the same as having no faults: check the ignition is on.</string>
+    <string name="faults_current">Present now</string>
+    <string name="faults_permanent">Permanent</string>
+    <string name="faults_modules">Fault memory of each module</string>
+    <string name="faults_modules_read">Read every module</string>
+    <string name="faults_modules_hint">Asks each module for its own list, which has the body, brake and comfort faults that OBD does not show. With a catalogue chosen on the live screen, its modules are asked and its texts are shown.</string>
+    <string name="faults_modules_busy">Module %1$s, %2$d of %3$d…</string>
+    <string name="faults_modules_summary">%1$d modules answered, %2$d codes.</string>
+    <string name="faults_module_clean">No codes</string>
+    <string name="faults_module_refused">Answered, but does not give its list this way</string>
 </resources>

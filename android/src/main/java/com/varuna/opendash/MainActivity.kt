@@ -40,6 +40,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -357,6 +359,15 @@ private fun App(
     var updateDismissed by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         if (settings.checkUpdates) AppUpdate.checkOnStart(context.applicationContext)
+        // The catalogue of last time, with its model and module: without it
+        // every start of the app began by choosing the car again.
+        val brand = settings.catalogueBrand
+        if (Session.catalogue == null && brand.isNotEmpty()) {
+            val last = withContext(Dispatchers.IO) {
+                runCatching { plugins.load(brand, settings.catalogueLanguage) }.getOrNull()
+            }
+            if (Session.catalogue == null && settings.catalogueBrand == brand) Session.use(last)
+        }
     }
     (AppUpdate.status as? AppUpdate.Status.Available)?.let { available ->
         if (!updateDismissed && !monitor.isRunning && tabName != Tab.SETTINGS.name) {
@@ -443,7 +454,7 @@ private fun App(
                 detail == Detail.IDENTIFICATION -> IdentificationScreen()
                 tab == Tab.LINK -> LinkScreen(settings) { detailName = Detail.IDENTIFICATION.name }
                 tab == Tab.LIVE -> LiveScreen(monitor, plugins, settings, authenticate)
-                tab == Tab.HEALTH -> HealthScreen()
+                tab == Tab.HEALTH -> HealthScreen(plugins, settings)
                 tab == Tab.FILES -> FilesScreen(store) { session, name ->
                     recording = session
                     recordingName = name

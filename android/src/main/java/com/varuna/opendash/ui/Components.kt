@@ -8,6 +8,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -19,9 +23,12 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
@@ -35,8 +42,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import com.varuna.opendash.R
 
 /**
  * The handful of shapes every screen is built from.
@@ -266,7 +276,11 @@ fun <T> Combo(
                 modifier = Modifier.padding(start = 2.dp),
             )
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        if (open && options.size > LONG_LIST) {
+            // A menu composes every option before it shows the first one, and
+            // Mitsubishi has 376 models, PIWIS 3 000 modules.
+            LongList(label, value, options, render, { open = false }) { onSelect(it); open = false }
+        } else DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { option ->
                 DropdownMenuItem(
                     text = { Text(render(option)) },
@@ -280,6 +294,60 @@ fun <T> Combo(
                         }
                     },
                 )
+            }
+        }
+    }
+}
+
+/** Above this a list gets a filter and is drawn only where it is seen. */
+private const val LONG_LIST = 16
+
+@Composable
+private fun <T> LongList(
+    label: String,
+    value: T,
+    options: List<T>,
+    render: (T) -> String,
+    onDismiss: () -> Unit,
+    onSelect: (T) -> Unit,
+) {
+    var filter by remember { mutableStateOf("") }
+    val shown = remember(options, filter) {
+        val words = filter.trim().split(' ').filter { it.isNotEmpty() }
+        if (words.isEmpty()) options else options.filter { o -> render(o).let { t -> words.all { t.contains(it, true) } } }
+    }
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = (options.indexOf(value) - 2).coerceAtLeast(0))
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth().fillMaxHeight(0.85f),
+        ) {
+            Column(Modifier.padding(vertical = 12.dp)) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+                OutlinedTextField(
+                    value = filter,
+                    onValueChange = { filter = it },
+                    label = { Text(stringResource(R.string.live_search)) },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+                LazyColumn(state = list) {
+                    items(shown) { option ->
+                        DropdownMenuItem(
+                            text = { Text(render(option)) },
+                            onClick = { onSelect(option) },
+                            trailingIcon = {
+                                if (option == value) Icon(Icons.Filled.Check, contentDescription = null)
+                            },
+                        )
+                    }
+                }
             }
         }
     }

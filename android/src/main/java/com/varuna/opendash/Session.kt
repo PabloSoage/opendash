@@ -55,6 +55,25 @@ object Session {
      */
     var modulesPresent by mutableStateOf<List<Int>>(emptyList())
 
+    /** The catalogue's modules this car was found to have, each with its variant. */
+    var modulesFound by mutableStateOf<Map<String, String>>(emptyMap())
+
+    /**
+     * The catalogue in use, for every screen that can say more with one.
+     *
+     * Taking it also tells the diagnostics where that marque's modules answer,
+     * which for PSA and Mitsubishi nothing else says.
+     */
+    var catalogue by mutableStateOf<com.varuna.opendash.data.Catalogue?>(null)
+        private set
+
+    fun use(catalogue: com.varuna.opendash.data.Catalogue?) {
+        this.catalogue = catalogue
+        modulesFound = emptyMap()
+        diagnostics.answerIds = catalogue?.answerIds.orEmpty()
+        if (catalogue?.uds == true) diagnostics.uds = true
+    }
+
     enum class State { DISCONNECTED, CONNECTING, CONNECTED, CHANNEL_OPEN }
 
     /**
@@ -181,6 +200,13 @@ object Session {
         null
     }
 
+    /** Whether the socket is still there, bringing [state] into line if not. */
+    fun linkIsUp(): Boolean {
+        if (sm3.isConnected && state == State.CHANNEL_OPEN) return true
+        guarded { throw java.io.IOException(sm3.lastFault ?: "the link went away") }
+        return false
+    }
+
     // ── what the transport is reporting about itself ──────────────────────
 
     /**
@@ -231,6 +257,7 @@ object Session {
         firmware = ""
         vehicle = null
         modulesPresent = emptyList()
+        modulesFound = emptyMap()
     }
 
     /**

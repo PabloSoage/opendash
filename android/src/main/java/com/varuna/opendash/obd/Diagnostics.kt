@@ -89,9 +89,17 @@ class Diagnostics(private val sm3: Sm3Client) {
      * it ends diagnostic mode, which also drops any emitted packet and any
      * device held by `AE`. It writes nothing and moves nothing; the most it can
      * do is stop this app's own live stream if both run at once.
+     *
+     * 0x0A, 0x18 and 0x21 are for cars that are not GM. 0x0A is OBD's list of
+     * permanent codes. 0x21 ReadDataByLocalIdentifier and 0x18
+     * ReadDiagnosticTroubleCodesByStatus are KWP2000's names for what UDS does
+     * with 0x22 and 0x19: PSA, Mitsubishi and the older Hyundai and Kia
+     * modules answer those and not the UDS ones.
      */
     private val readServices =
-        setOf(0x01, 0x02, 0x03, 0x06, 0x07, 0x09, 0x19, 0x1A, 0x22, 0x2C, 0xAA, 0x3E, 0xA9, 0x20)
+        setOf(
+            0x01, 0x02, 0x03, 0x06, 0x07, 0x09, 0x0A, 0x18, 0x19, 0x1A, 0x21, 0x22, 0x2C, 0xAA, 0x3E, 0xA9, 0x20,
+        )
 
     /**
      * The one service that may be added to [readServices], and only while the
@@ -106,8 +114,10 @@ class Diagnostics(private val sm3: Sm3Client) {
      */
     private fun refuseIfNotRead(payload: ByteArray) {
         val service = payload.firstOrNull()?.toInt()?.and(0xff) ?: return
-        // A flow-control frame is transport, not a service.
-        if (service and 0xf0 == 0x30) return
+        // No exception for 0x3X here. There was one, meant for flow control,
+        // and it let 0x31, 0x34, 0x36 and 0x3B through: a payload has its
+        // service first, and flow control never comes this way (it goes out
+        // through sendFrame, and [refuseRawIfNotRead] knows it by its frame).
         if (service == Actuation.SERVICE) {
             // `AE 00` hands everything back and cannot drive anything, so it
             // is never locked out: the way out of a held output must not
@@ -170,9 +180,24 @@ class Diagnostics(private val sm3: Sm3Client) {
      */
     private fun acceptor(txId: Int, rxId: Int): (Int) -> Boolean = when (rxId) {
         ANY -> ({ isDiagnosticReply(it) })
+        LISTED -> answerIds[txId].orEmpty().let { listed -> ({ it in listed }) }
         PAIRED -> ({ it == txId + 8 || it == txId + 0x6A })
         else -> ({ it == rxId })
     }
+
+    /**
+     * Where the modules of the catalogue in use answer, by request address.
+     *
+     * A PSA module asked on 0x6A8 answers on 0x688 and one asked on 0x744 on
+     * 0x644: nothing about the first number gives the second, so a catalogue
+     * that knows says it here. Empty for one that does not, and then the
+     * address is worked out as [responseIdFor] does.
+     */
+    @Volatile
+    var answerIds: Map<Int, Set<Int>> = emptyMap()
+
+    private fun answersOn(txId: Int): Int =
+        if (answerIds[txId].isNullOrEmpty()) responseIdFor(txId) else LISTED
 
     private fun sendSegmented(txId: Int, payload: ByteArray, rxId: Int): Boolean {
         val first = ByteArray(8)
@@ -188,7 +213,7 @@ class Diagnostics(private val sm3: Sm3Client) {
         var cleared = false
         val until = System.currentTimeMillis() + FLOW_CONTROL_MS
         while (!cleared && System.currentTimeMillis() < until) {
-            sm3.receive(minOf(SLICE_MS, until - System.currentTimeMillis()))
+            sm3.receive(minOf(SLICE_MS, until - System.currentTimeMillis()), untilFrame = true)
             for (frame in sm3.drain()) {
                 if (!accepts(frame.id)) continue
                 val pci = frame.data.getOrNull(0)?.toInt()?.and(0xff) ?: continue
@@ -276,7 +301,7 @@ class Diagnostics(private val sm3: Sm3Client) {
         txId: Int,
         payload: ByteArray,
         timeoutMs: Long = 1500,
-        rxId: Int = responseIdFor(txId),
+        rxId: Int = answersOn(txId),
     ): ByteArray? {
         refuseIfNotRead(payload)
         asking.lock()
@@ -352,7 +377,7 @@ class Diagnostics(private val sm3: Sm3Client) {
 
     private fun attempt(txId: Int, payload: ByteArray, until: Long, rxId: Int, retrySilence: Boolean): Attempt {
         isotp.reset()
-        sm3.listen(answersFor(txId, rxId))
+        sm3.listen(if (rxId == LISTED) answerIds[txId].orEmpty() else answersFor(txId, rxId))
         spill(sm3.drain())
         if (payload.size <= SINGLE_FRAME_BYTES) {
             sm3.send(txId, payload)
@@ -383,8 +408,9 @@ class Diagnostics(private val sm3: Sm3Client) {
         // wheel speed frame.
         val accepts = acceptor(txId, rxId)
         while (System.currentTimeMillis() < deadline) {
-            // Blocks for the slice, so this is a read and not a spin.
-            sm3.receive(minOf(SLICE_MS, deadline - System.currentTimeMillis()))
+            // Blocks until a frame arrives or the slice ends, so this is a read
+            // and not a spin.
+            sm3.receive(minOf(SLICE_MS, deadline - System.currentTimeMillis()), untilFrame = true)
             if (System.currentTimeMillis() >= nextPoll) {
                 sm3.poll()
                 nextPoll = System.currentTimeMillis() + POLL_EVERY_MS
@@ -444,7 +470,11 @@ class Diagnostics(private val sm3: Sm3Client) {
                 // which is why it was never seen — and it is precisely what a
                 // multi-PID mode 01 stops doing.
                 if (pci == 0x10 && !flowControlSent) {
-                    sm3.sendFrame(requestIdFor(frame.id, txId), IsoTp.FLOW_CONTROL)
+                    // A module asked by its own address is told on that address.
+                    // Working it back from the answer sent a PSA module's
+                    // (0x644, asked on 0x744) to 0x244, a GM address.
+                    val to = if (txId == FUNCTIONAL) requestIdFor(frame.id, txId) else txId
+                    sm3.sendFrame(to, IsoTp.FLOW_CONTROL)
                     flowControlSent = true
                     // The flow control's own round trip through the adapter
                     // is not the module's silence.
@@ -466,6 +496,10 @@ class Diagnostics(private val sm3: Sm3Client) {
      */
     private fun answers(request: ByteArray, answer: ByteArray): Boolean {
         val sid = request[0].toInt() and 0xff
+        if (sid == 0x21) {
+            if ((answer[0].toInt() and 0xff) == 0x7F) return answer.size >= 2 && (answer[1].toInt() and 0xff) == sid
+            return answer.size >= 2 && (answer[0].toInt() and 0xff) == 0x61 && answer[1] == request[1]
+        }
         if (sid != 0x22 && sid != 0x01) return true
         val first = answer[0].toInt() and 0xff
         if (first == 0x7F) return answer.size >= 2 && (answer[1].toInt() and 0xff) == sid
@@ -762,10 +796,38 @@ class Diagnostics(private val sm3: Sm3Client) {
         answered
     }
 
+    /**
+     * A request a catalogue spells out whole, and the whole answer to it, or
+     * null when there is none or it is a refusal. See [com.varuna.opendash.data.Packed].
+     */
+    fun readWhole(request: ByteArray, txId: Int, timeoutMs: Long = 1000): ByteArray? {
+        val r = request(txId, request, timeoutMs = timeoutMs) ?: return null
+        return r.takeIf { it.isNotEmpty() && (it[0].toInt() and 0xff) == (request[0].toInt() and 0xff) + 0x40 }
+    }
+
+    /**
+     * [probe] for such requests: which of them [module] answers, and with how
+     * many bytes of data, by [com.varuna.opendash.data.Packed.id].
+     */
+    fun probeWhole(
+        requests: List<com.varuna.opendash.data.Packed>,
+        module: Int,
+        onProgress: (Int, Int) -> Unit = { _, _ -> },
+    ): Map<Int, Int> = withTesterPresent(module) {
+        val out = LinkedHashMap<Int, Int>()
+        val distinct = requests.distinctBy { it.id }
+        for ((i, p) in distinct.withIndex()) {
+            onProgress(i, distinct.size)
+            val r = readWhole(p.request, module, timeoutMs = 600) ?: continue
+            out[p.id] = r.size - p.header
+        }
+        out
+    }
+
     /** The supported-PID bitmasks, four requests instead of ninety-six. */
     fun supportedPids(): Set<Int> = withTesterPresent {
         val masks = HashMap<Int, ByteArray>()
-        for (base in listOf(0x00, 0x20, 0x40, 0x60, 0x80, 0xA0)) {
+        for (base in listOf(0x00, 0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0)) {
             val m = mode01(base) ?: break
             masks[base] = m
             // bit 0 of the last byte says whether the next block exists
@@ -791,6 +853,119 @@ class Diagnostics(private val sm3: Sm3Client) {
      */
     fun pendingFaults(): List<Dtc> = faults(0x07, pending = true)
 
+    /**
+     * A broadcast, and what every module that heard it says.
+     *
+     * [request] takes the first answer, which for "which faults are stored"
+     * is one module's list handed over as the car's: the gearbox and the
+     * engine both answer 0x7DF. Each address is put together on its own here,
+     * and the wait ends when nobody has said anything for [QUIET_MS].
+     */
+    fun requestAll(payload: ByteArray, timeoutMs: Long = 1500): Map<Int, ByteArray> {
+        refuseIfNotRead(payload)
+        require(payload.size <= SINGLE_FRAME_BYTES) { "a broadcast has to fit one frame" }
+        asking.lock()
+        try {
+            replies.clear()
+            waiting = true
+            spill(sm3.drain())
+            sm3.send(FUNCTIONAL, payload)
+            val joining = HashMap<Int, IsoTp>()
+            val out = java.util.TreeMap<Int, ByteArray>()
+            var deadline = System.currentTimeMillis() + timeoutMs
+            var last = 0L
+            while (System.currentTimeMillis() < deadline) {
+                sm3.receive(minOf(SLICE_MS, deadline - System.currentTimeMillis()), untilFrame = true)
+                val frames = ArrayList<Sm3Client.CanFrame>()
+                while (true) frames.add(replies.poll() ?: break)
+                frames.addAll(sm3.drain())
+                for (frame in frames) {
+                    if (!isDiagnosticReply(frame.id)) {
+                        spill(frame)
+                        continue
+                    }
+                    last = System.currentTimeMillis()
+                    val done = joining.getOrPut(frame.id) { IsoTp() }.push(frame.id, frame.data)
+                    if (((frame.data.getOrNull(0)?.toInt() ?: 0) and 0xf0) == 0x10) {
+                        sm3.sendFrame(requestIdFor(frame.id, FUNCTIONAL), IsoTp.FLOW_CONTROL)
+                    }
+                    if (done == null) continue
+                    if (isPending(done)) deadline = maxOf(deadline, last + PENDING_MS)
+                    else if ((done[0].toInt() and 0xff) == (payload[0].toInt() and 0xff) + 0x40) out[frame.id] = done
+                }
+                if (out.isNotEmpty() && joining.values.none { it.inProgress() } &&
+                    System.currentTimeMillis() - last >= QUIET_MS
+                ) break
+            }
+            return out
+        } finally {
+            waiting = false
+            asking.unlock()
+        }
+    }
+
+    /**
+     * The OBD fault lists of every module that answers: stored (03), pending
+     * (07) and permanent (0A), by the address each was asked on. Null when no
+     * module answered at all, which is not a car without faults.
+     */
+    fun obdFaults(): Map<Int, List<Fault>>? {
+        val out = java.util.TreeMap<Int, List<Fault>>()
+        var heard = false
+        for ((mode, kind) in listOf(
+            0x03 to Fault.Kind.STORED, 0x07 to Fault.Kind.PENDING, 0x0A to Fault.Kind.PERMANENT,
+        )) {
+            // Permanent codes came in 2010; a car without them says nothing.
+            for ((id, r) in requestAll(byteArrayOf(mode.toByte()), if (mode == 0x0A) 600 else 1500)) {
+                val list = FaultLists.obd(r, mode, kind) ?: continue
+                heard = true
+                val module = requestIdFor(id, FUNCTIONAL)
+                out[module] = out[module].orEmpty() + list
+            }
+        }
+        return if (heard) out else null
+    }
+
+    /**
+     * What [module] has in its own fault memory, which is more than OBD shows:
+     * OBD is emissions, and only the powertrain modules speak it.
+     *
+     * On a GM car `A9 81` with the status bits the factory tool asks for
+     * (current and history), whose answer is one frame a code on the address
+     * the module emits on. On the others `19 02`, and where that service does
+     * not exist KWP2000's `18 00 FF 00`.
+     */
+    fun moduleFaults(module: Int): ModuleFaults {
+        fun read(list: List<Fault>) = ModuleFaults(module, ModuleFaults.Outcome.READ, list)
+        if (!uds && answerIds.isEmpty()) {
+            val emits = streamIdFor(module)
+            val answers = responseIdFor(module)
+            val frames = raw(
+                module, byteArrayOf(0x03, 0xA9.toByte(), 0x81.toByte(), 0x12),
+                accepts = { it == emits || it == answers },
+                flowControl = { null },
+                silenceMs = 200, timeoutMs = 1000,
+            )
+            FaultLists.gmlan(frames.filter { it.id == emits }.map { it.data })?.let { return read(it) }
+            return ModuleFaults(
+                module,
+                if (frames.isEmpty()) ModuleFaults.Outcome.SILENT else ModuleFaults.Outcome.REFUSED,
+                emptyList(),
+            )
+        }
+        var heard = false
+        for (request in FAULT_REQUESTS) {
+            val r = request(module, request, timeoutMs = 1000) ?: continue
+            heard = true
+            (FaultLists.uds(r) ?: FaultLists.kwp(r))?.let { return read(it) }
+        }
+        return ModuleFaults(
+            module,
+            if (heard) ModuleFaults.Outcome.REFUSED else ModuleFaults.Outcome.SILENT,
+            emptyList(),
+        )
+    }
+
     private fun faults(mode: Int, pending: Boolean): List<Dtc> {
         val r = request(FUNCTIONAL, byteArrayOf(mode.toByte()), rxId = ANY) ?: return emptyList()
         // 43 <count> <pairs...> on a segmented answer, 43 <pairs...> on a short one.
@@ -803,7 +978,7 @@ class Diagnostics(private val sm3: Sm3Client) {
     /** Mode 09 PID 02: the VIN, as the engine reports it. */
     fun vin(): String? {
         val r = request(FUNCTIONAL, byteArrayOf(0x09, 0x02), rxId = ANY) ?: return null
-        if (r.size < 3) return null
+        if (r.size < 4 || (r[0].toInt() and 0xff) != 0x49) return null
         // 49 02 <count> then the characters
         return String(r.copyOfRange(3, r.size), Charsets.US_ASCII).trim { it <= ' ' }
     }
@@ -817,9 +992,20 @@ class Diagnostics(private val sm3: Sm3Client) {
         // answer costs one request. A UDS engine refuses `1A` (`7F 1A 11`,
         // service not supported) at once, so asking costs nothing there either.
         uds = false
+        // A PSA engine is not at 7E0, and there every question here would wait
+        // out its whole time: fourteen seconds before anything else could
+        // start. Two unanswered and nobody at the address is the end of it.
+        var heard = false
+        var unanswered = 0
         val gm = withTesterPresent(txId) {
             fun read(localId: Int): String? {
-                val r = request(txId, byteArrayOf(0x1A, localId.toByte())) ?: return null
+                if (!heard && unanswered == 2) return null
+                val r = request(txId, byteArrayOf(0x1A, localId.toByte()))
+                if (r == null) {
+                    unanswered++
+                    return null
+                }
+                heard = true
                 if (r.size < 3 || (r[0].toInt() and 0xff) != 0x5A) return null
                 return String(r.copyOfRange(2, r.size), Charsets.US_ASCII).trim { it <= ' ' }
             }
@@ -832,7 +1018,11 @@ class Diagnostics(private val sm3: Sm3Client) {
             )
         }
         if (gm.known) return gm
-        return identifyUds(txId) ?: gm
+        if (heard || isThere(txId, timeoutMs = 600)) identifyUds(txId)?.let { return it }
+        // Neither. Every car since 2008 still says its VIN over OBD, and the
+        // VIN is what a scan is remembered by.
+        val vin = vin()?.takeIf { it.isNotBlank() } ?: return gm
+        return VehicleId(vin, gm.system, gm.engine, gm.calibration, gm.moduleSerial)
     }
 
     /**
@@ -856,13 +1046,14 @@ class Diagnostics(private val sm3: Sm3Client) {
                 readDataByIdentifier(did, txId = txId)?.let { Identifiers.text(it) }
             val part = read(0xF187)
             val software = read(0xF189)
+            val odx = read(0xF19E)
             VehicleId(
                 vin = read(0xF190),
-                system = read(0xF19E),
+                system = odx,
                 engine = read(0xF197),
                 calibration = listOfNotNull(part, software).joinToString(" ").ifEmpty { null },
                 moduleSerial = read(0xF18C),
-                odx = read(0xF19E),
+                odx = odx,
                 uds = true,
             )
         }
@@ -970,7 +1161,7 @@ class Diagnostics(private val sm3: Sm3Client) {
      * did not happen.
      */
     fun keepAlive(module: Int = ENGINE) {
-        fire(module, TESTER_PRESENT)
+        fire(module, if (uds) UDS_TESTER_PRESENT else TESTER_PRESENT)
     }
 
     /**
@@ -1085,16 +1276,24 @@ class Diagnostics(private val sm3: Sm3Client) {
         // On UDS the same probe is `22 F1 90`, and only the powertrain pair is
         // swept: the GM range 0x241..0x25F means nothing on such a car, and the
         // VW group's other modules answer behind the gateway on their own ids.
+        // Unless the catalogue says which ids those are: then [among] has them.
         val candidates = among ?: if (uds) (0x7E0..0x7E7).toList() else MODULES
         candidates.filter { module ->
             onProgress(module)
-            if (uds) {
-                readDataByIdentifier(0xF190, module, timeoutMs = 300) != null
+            if (uds || answerIds.isNotEmpty()) {
+                isThere(module)
             } else {
                 readLocalIdentifier(0x90, module, timeoutMs = 300) != null
             }
         }
     }
+
+    /**
+     * Whether anything answers at [module]. A refusal is an answer: a module
+     * that has no F190, or speaks KWP2000 and has no `22` at all, says so.
+     */
+    fun isThere(module: Int, timeoutMs: Long = 250): Boolean =
+        request(module, byteArrayOf(0x22, 0xF1.toByte(), 0x90.toByte()), timeoutMs = timeoutMs) != null
 
     /**
      * Everything [module] will say about itself.
@@ -1282,6 +1481,23 @@ class Diagnostics(private val sm3: Sm3Client) {
 
         /** Either request + 8 or request + 0x6A, whichever the module uses. */
         const val PAIRED = -3
+
+        /** Wherever the catalogue says it does. See [answerIds]. */
+        const val LISTED = -4
+
+        /** Silence that ends a broadcast somebody has already answered. */
+        private const val QUIET_MS = 300L
+
+        /**
+         * How to ask a module that is not GM for its faults, in turn: every
+         * status, then only the three that matter for one that refuses a mask
+         * it does not fully support, then KWP2000.
+         */
+        private val FAULT_REQUESTS = listOf(
+            byteArrayOf(0x19, 0x02, 0xFF.toByte()),
+            byteArrayOf(0x19, 0x02, 0x0D),
+            byteArrayOf(0x18, 0x00, 0xFF.toByte(), 0x00),
+        )
 
         /** The addresses an answer to [txId] may arrive on; empty for "any". */
         fun answersFor(txId: Int, rxId: Int): List<Int> = when {

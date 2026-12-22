@@ -43,6 +43,8 @@ class Catalogue(
      * identifier 0x000C, read with `22 00 0C`, which is something else.
      */
     val uds: Boolean = false,
+    /** The definitions of a catalogue that packs many values in an answer. */
+    val pack: EcuPack? = null,
 ) {
     class Parameter(
         val key: String,
@@ -53,7 +55,18 @@ class Catalogue(
         val unit: String,
         val min: Double,
         val max: Double,
+        /** Set when the value is a piece of a longer answer. See [EcuPack]. */
+        val packed: Packed? = null,
+        states: Map<Long, String>? = null,
     ) {
+        // Worked out once. The poller scales and names every reading of every
+        // row, and doing it from the text each time was two regular
+        // expressions, two number parses and three string builds per sample.
+        private val scaling = Scaling.parse(formula)
+
+        /** What its values mean, when they are states and not quantities. */
+        val states: Map<Long, String>? = states ?: scaling.states
+
         /**
          * What makes this row different from every other one on screen.
          *
@@ -64,7 +77,7 @@ class Catalogue(
          * "Dummy EPID". A key names a concept; this names a row.
          */
         val signature: String
-            get() = "$name|$pid|$bytes|$formula|$unit"
+            get() = rowKey.substring(4)
 
         /**
          * How a parameter is named in every map that holds one — the selection,
@@ -75,11 +88,31 @@ class Catalogue(
          * the numbers simply never arrive, with nothing on screen to say why.
          */
         val rowKey: String
-            get() = "cat:$signature"
+            get() = rowKeyMade ?: "cat:$name|$pid|$bytes|$formula|$unit".also { rowKeyMade = it }
+        private var rowKeyMade: String? = null
 
         /** How the identifier is written wherever a row has to name it. */
         val identifierText: String
-            get() = String.format(java.util.Locale.ROOT, "0x%04X", pid)
+            get() = identifierMade ?: describe().also { identifierMade = it }
+        private var identifierMade: String? = null
+
+        private fun describe(): String {
+            val p = packed ?: return String.format(java.util.Locale.ROOT, "0x%04X", pid)
+            val whole = p.shift == 0 && p.bits == p.bytes * 8
+            return p.request.joinToString("") { String.format(java.util.Locale.ROOT, "%02X", it) } +
+                "@" + p.at + (if (whole) "" else "." + p.shift)
+        }
+
+        /** Whether this tool can ask for it and turn the answer into a number. */
+        val requestable: Boolean
+            get() = packed != null || (pid in 0..0xffff && bytes in 1..4)
+
+        /** Whether a module that answered [size] bytes of data can hold this row. */
+        fun fits(size: Int): Boolean = packed?.fits(size) ?: (size == bytes)
+
+        /** The name of the state [value] is, or null when it is a quantity. */
+        fun stateOf(value: Double): String? =
+            states?.get(value.toLong())?.takeIf { it.isNotEmpty() && value == Math.rint(value) }
 
         /**
          * True when this row is one bit of a packed byte — a state, not a
@@ -93,23 +126,17 @@ class Catalogue(
          * are on and off.
          */
         val isFlag: Boolean
-            get() = SINGLE_BIT.matches(formula)
+            get() = states == null && (packed?.let { it.bits == 1 } ?: scaling.flag)
 
         /**
          * Apply the catalogue's own scaling. The grammar is small — a factor
          * and an offset, or a shift and a mask for status bits — and anything
          * outside it returns the raw value rather than a wrong one.
          */
-        fun scale(raw: Long): Double? {
-            LINEAR.matchEntire(formula)?.let { m ->
-                val (factor, offset) = m.destructured
-                return signedIfItMustBe(raw) * factor.toDouble() + offset.toDouble()
-            }
-            BITS.matchEntire(formula)?.let { m ->
-                val (shift, mask) = m.destructured
-                return ((raw shr shift.toInt()) and mask.removePrefix("0x").toLong(16)).toDouble()
-            }
-            return null
+        fun scale(raw: Long): Double? = when (scaling.kind) {
+            Scaling.LINEAR -> signedIfItMustBe(raw) * scaling.factor + scaling.offset
+            Scaling.BITS -> ((raw shr scaling.shift) and scaling.mask).toDouble()
+            else -> null
         }
 
         /**
@@ -129,23 +156,105 @@ class Catalogue(
          * none leaves it — a raw below 128 reads the same either way.
          */
         private fun signedIfItMustBe(raw: Long): Long {
-            if (min >= 0 || !SIGNED.matches(formula)) return raw
+            if (min >= 0 || scaling.offset != 0.0) return raw
             val bits = bytes * 8
             if (bits >= 64) return raw
             val sign = 1L shl (bits - 1)
             return if (raw and sign != 0L) raw - (1L shl bits) else raw
         }
+    }
 
-        private companion object {
-            val LINEAR = Regex("""\(X\(0\)\*(-?[\d.]+)\)([+-][\d.]+)""")
-            val SIGNED = Regex("""\(X\(0\)\*(-?[\d.]+)\)\+0""")
-            val BITS = Regex("""\(X\(0\)>>(\d+)\)&(0x[0-9a-fA-F]+)""")
-            val SINGLE_BIT = Regex("""\(X\(0\)>>\d+\)&0x1""")
+    /**
+     * A formula, read once.
+     *
+     * GDS2 packages of different years write the same thing in different ways:
+     * `(X(0)*0.25)+0`, `y=(0.25x+0)/1`, `X(0)/64`. The later ones (gm-global,
+     * gm-china) also write states in the formula, `([0,0],No),([1,1],Yes)`.
+     * What is none of these stays unscaled, and the row shows no number.
+     */
+    internal class Scaling(
+        val kind: Int,
+        val factor: Double = 1.0,
+        val offset: Double = 0.0,
+        val shift: Int = 0,
+        val mask: Long = -1,
+        val states: Map<Long, String>? = null,
+    ) {
+        val flag: Boolean get() = kind == BITS && mask == 1L
+
+        companion object {
+            const val NONE = 0
+            const val LINEAR = 1
+            const val BITS = 2
+
+            private const val N = """([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)"""
+            private val PRODUCT = Regex("""\(X\(0\)\*$N\)$N""")
+            private val MASKED = Regex("""\(X\(0\)>>(\d+)\)&(0x[0-9a-fA-F]+)""")
+            private val QUOTIENT = Regex("""y=\(${N}x\+$N\)/$N""")
+            private val DIVIDED = Regex("""X\(0\)/$N""")
+            private val SHIFTED = Regex("""X\(0\)<<(\d+)""")
+            private val STATE = Regex("""\(\[(\d+),(\d+)],([^()]*)\)""")
+            private val NOTHING = Scaling(NONE)
+            private val PLAIN = Scaling(LINEAR)
+
+            /** Ranges are written out only when short; a long one is not a state. */
+            private const val WIDEST_STATE = 64L
+
+            // A catalogue has tens of thousands of rows and a few hundred
+            // formulas, so each is read once per process.
+            private val known = java.util.concurrent.ConcurrentHashMap<String, Scaling>()
+
+            fun parse(formula: String): Scaling {
+                // A packed row's formula is its place in the answer, one per row.
+                if ('@' in formula) return NOTHING
+                return known.getOrPut(formula) { read(formula) }
+            }
+
+            private fun read(f: String): Scaling {
+                if (f == "X(0)") return PLAIN
+                PRODUCT.matchEntire(f)?.let { m ->
+                    return Scaling(LINEAR, m.groupValues[1].toDouble(), m.groupValues[2].toDouble())
+                }
+                MASKED.matchEntire(f)?.let { m ->
+                    return Scaling(BITS, shift = m.groupValues[1].toInt(), mask = m.groupValues[2].drop(2).toLong(16))
+                }
+                QUOTIENT.matchEntire(f)?.let { m ->
+                    val (a, b, c) = m.destructured
+                    val by = c.toDouble()
+                    return if (by == 0.0) NOTHING else Scaling(LINEAR, a.toDouble() / by, b.toDouble() / by)
+                }
+                DIVIDED.matchEntire(f)?.let { m ->
+                    val by = m.groupValues[1].toDouble()
+                    return if (by == 0.0) NOTHING else Scaling(LINEAR, 1 / by)
+                }
+                SHIFTED.matchEntire(f)?.let { m ->
+                    return Scaling(LINEAR, (1L shl m.groupValues[1].toInt().coerceAtMost(62)).toDouble())
+                }
+                if (f.startsWith("([")) {
+                    val states = HashMap<Long, String>()
+                    for (m in STATE.findAll(f)) {
+                        val from = m.groupValues[1].toLongOrNull() ?: continue
+                        val to = m.groupValues[2].toLongOrNull() ?: continue
+                        if (to - from in 0 until WIDEST_STATE) for (v in from..to) states[v] = m.groupValues[3]
+                    }
+                    if (states.isNotEmpty()) return Scaling(LINEAR, states = states)
+                }
+                return NOTHING
+            }
         }
     }
 
     /** One configuration of one module, and the parameter keys it exposes. */
-    class Variant(val name: String, val module: String, val keys: List<String>)
+    class Variant(
+        val name: String,
+        val module: String,
+        val keys: List<String>,
+        /** Its definition in the [EcuPack], for a catalogue that has one. */
+        val ecu: EcuPack.Ecu? = null,
+    ) {
+        /** How many values it has, for a list to say. */
+        val size: Int get() = ecu?.values ?: keys.size
+    }
 
     /** A module the marque fits, and where on the bus it answers. */
     class Module(val name: String, val address: Int, val bus: String) {
@@ -205,9 +314,16 @@ class Catalogue(
         // like it was full of duplicates, because it was.
         val seen = HashSet<String>()
         val out = ArrayList<Parameter>()
+        // Variants share blocks: a PSA engine lists a hundred software versions
+        // that read the same values.
+        if (pack != null) {
+            for (ecu in chosen.mapNotNull { it.ecu }.distinctBy { it.valuesAt to it.valuesLength }) {
+                for (p in pack.valuesOf(ecu)) if (seen.add(p.rowKey)) out.add(p)
+            }
+        }
         for (k in keys) {
             for (p in byKey[k].orEmpty()) {
-                if (seen.add(p.signature)) {
+                if (seen.add(p.rowKey)) {
                     out.add(p)
                 }
             }
@@ -304,6 +420,44 @@ class Catalogue(
     }
 
     /**
+     * Which definition a module is, from what it [answered]: request id (see
+     * [Packed.id]) to bytes of data, for a pool of [candidates].
+     *
+     * Hyundai and PSA modules do not name themselves the way a VW group one
+     * does. What tells two definitions apart is what they can be asked: the
+     * right one's requests are all answered, and the answers are long enough
+     * for its values. Null when nothing was answered or two fit equally well
+     * and are not the same block.
+     */
+    fun bestFit(candidates: List<Variant>, answered: Map<Int, Int>): Variant? {
+        val best = bestFits(candidates, answered)
+        return best.firstOrNull()?.takeIf { best.distinctBy { v -> v.ecu!!.valuesAt }.size == 1 }
+    }
+
+    /** Every one of [candidates] that fits best, more than one when nothing tells them apart. */
+    fun bestFits(candidates: List<Variant>, answered: Map<Int, Int>): List<Variant> {
+        val pack = pack ?: return emptyList()
+        // Definitions share blocks, and a PSA address lists hundreds of them.
+        val scores = HashMap<Long, Int>()
+        val scored = candidates.filter { it.ecu != null && it.size > 0 }.map { v ->
+            v to scores.getOrPut(v.ecu!!.valuesAt) {
+                var score = 0
+                for ((id, rows) in pack.valuesOf(v.ecu).groupBy { it.pid }) {
+                    val size = answered[id]
+                    score += if (size != null && rows.all { it.fits(size) }) 1 else -2
+                }
+                score
+            }
+        }
+        val top = scored.maxOfOrNull { it.second } ?: return emptyList()
+        return if (top <= 0) emptyList() else scored.filter { it.second == top }.map { it.first }
+    }
+
+    /** Where the modules of a catalogue that says so answer, by request address. */
+    val answerIds: Map<Int, Set<Int>> =
+        pack?.ecus?.values.orEmpty().groupBy { it.tx }.mapValues { (_, e) -> e.map { it.rx }.toSet() }
+
+    /**
      * The widths the catalogue lists for each identifier among [parameters],
      * which is what splitting a batched `22` answer needs to go on before the
      * module has answered anything. See Diagnostics.readDataByIdentifiers.
@@ -360,6 +514,23 @@ class Catalogue(
 
             val uds = File(directory, "plugin.json").takeIf { it.isFile }?.readText()
                 ?.let { PROTOCOL_UDS.containsMatchIn(it) } ?: false
+
+            // A pack describes everything its ECUs can be asked, including the
+            // few rows of theirs that also fit parameters.tsv, which is there
+            // for versions of this app that do not know packs.
+            val pack = EcuPack.open(directory, suffix)
+            if (pack != null && pack.fitted.isNotEmpty()) {
+                val names = HashMap<Pair<String, String>, String>()
+                val owned = pack.fitted.map { f ->
+                    val module = names.getOrPut(f.model to f.module) { f.model + ": " + f.module }
+                    Variant(f.variant, module, emptyList(), pack.ecus.getValue(f.ecu))
+                }
+                return Catalogue(
+                    directory.name, emptyList(), owned,
+                    owned.map { Module(it.module, it.ecu!!.tx, "HS_CAN_500k") }.distinctBy { it.name to it.address },
+                    uds, pack,
+                )
+            }
 
             return Catalogue(directory.name, parameters, variants, modules, uds)
         }

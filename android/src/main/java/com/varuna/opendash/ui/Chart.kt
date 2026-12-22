@@ -46,6 +46,8 @@ fun ParameterChart(
     tick: Int,
     modifier: Modifier = Modifier,
     colour: Color = MaterialTheme.colorScheme.primary,
+    /** What a value is called, for a quantity that is a state and not a number. */
+    stateOf: (Double) -> String? = { null },
 ) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Column(modifier = modifier.fillMaxWidth().padding(vertical = 8.dp)) {
@@ -62,7 +64,7 @@ fun ParameterChart(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                String.format(Locale.ROOT, "%.2f", series.last),
+                stateOf(series.last) ?: String.format(Locale.ROOT, "%.2f", series.last),
                 style = ValueStyle,
                 color = MaterialTheme.colorScheme.onSurface,
             )

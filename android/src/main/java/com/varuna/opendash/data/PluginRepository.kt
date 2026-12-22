@@ -59,8 +59,34 @@ class PluginRepository(context: Context) {
         root.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }
             ?.map { it.name }?.sorted() ?: emptyList()
 
-    fun load(brand: String, language: String): Catalogue? =
-        Catalogue.load(File(root, brand), language)
+    /**
+     * Blocking, and for a VW group catalogue seconds of it: 586 000 lines of
+     * variants. Call it from a worker thread. The last one is kept, because
+     * the live and the health screens both want it.
+     */
+    fun load(brand: String, language: String): Catalogue? = synchronized(loading) {
+        val key = Triple(brand, language, revision)
+        kept?.takeIf { it.first == key }?.second
+            ?: Catalogue.load(File(root, brand), language)?.also { kept = key to it }
+    }
+
+    private val loading = Any()
+    private var kept: Pair<Triple<String, String, Int>, Catalogue>? = null
+
+    /** What an installed catalogue says [wanted] mean. Blocking. See [FaultTexts]. */
+    fun meaningsOf(
+        catalogue: Catalogue,
+        module: Int,
+        model: String,
+        wanted: List<com.varuna.opendash.obd.Fault>,
+        language: String,
+    ): Map<String, FaultTexts.Meaning> {
+        val names = catalogue.modulesByAddress[module].orEmpty()
+        val ofModel = names.filter { model.isEmpty() || catalogue.modelOf(it) == model }.ifEmpty { names }
+        val pack = catalogue.pack
+            ?: return FaultTexts.find(File(root, catalogue.brand), wanted, ofModel.toSet(), language)
+        return FaultTexts.find(pack, ofModel.flatMap { catalogue.variantsOf(it) }.mapNotNull { it.ecu }, wanted)
+    }
 
     /**
      * How many parameters an installed catalogue has, from its `plugin.json`.
@@ -70,7 +96,8 @@ class PluginRepository(context: Context) {
      * that shows five catalogues would parse all of them on every redraw.
      */
     fun size(brand: String): Int = runCatching {
-        JSONObject(File(File(root, brand), "plugin.json").readText()).optInt("parameters", 0)
+        val about = JSONObject(File(File(root, brand), "plugin.json").readText())
+        maxOf(about.optInt("parameters", 0), about.optJSONObject("pack")?.optInt("distinct", 0) ?: 0)
     }.getOrDefault(0)
 
     fun remove(brand: String) {
@@ -112,16 +139,26 @@ class PluginRepository(context: Context) {
             // `variants.tsv` for all three languages), and Catalogue.load falls
             // back to it. Without it a Spanish install had no modules at all.
             val optional = listOf(
-                "variants$suffix.tsv", "variants.tsv", "modules.tsv", "dtc.tsv",
+                "variants$suffix.tsv", "variants.tsv", "modules.tsv",
                 "profiles.txt", "vehicles.txt", "actuators.tsv",
-            ).distinct()
+                // Definitions that pack many values in an answer, and what the
+                // fault codes mean. `dtc.tsv` is not asked for any more: it has
+                // no texts, nothing read it, and Mitsubishi's was 34 MB.
+                EcuPack.FITTED, FaultTexts.FILE,
+            ).plus(EcuPack.files(suffix)).distinct()
 
-            val fetched = fetchAll(source, brand, required + optional, onProgress)
+            val fetched = HashMap(fetchAll(source, brand, required + optional, onProgress))
+            // A pack only some languages have falls back to English, both files
+            // or neither: an index of one and the blocks of the other is noise.
+            if (suffix.isNotEmpty() && EcuPack.files(suffix).any { fetched[it] == null }) {
+                EcuPack.files(suffix).forEach { fetched.remove(it) }
+                fetched.putAll(fetchAll(source, brand, EcuPack.files(""), onProgress))
+            }
             for (name in required) {
                 val bytes = fetched[name] ?: error("the source has no $name for $brand")
                 File(staging, name).writeBytes(bytes)
             }
-            for (name in optional) {
+            for (name in fetched.keys - required.toSet()) {
                 fetched[name]?.let { File(staging, name).writeBytes(it) }
             }
 
@@ -129,7 +166,9 @@ class PluginRepository(context: Context) {
             target.deleteRecursively()
             if (!staging.renameTo(target)) error("could not install into " + target.name)
             revision++
-            Catalogue.load(target, language)?.parameters?.size ?: 0
+            Catalogue.load(target, language)?.let { c ->
+                c.pack?.ecus?.values?.distinctBy { it.valuesAt }?.sumOf { it.values } ?: c.parameters.size
+            } ?: 0
         } finally {
             staging.deleteRecursively()
         }
