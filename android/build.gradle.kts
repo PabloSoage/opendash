@@ -26,8 +26,8 @@ android {
         applicationId = "com.varuna.opendash"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.5.3"
+        versionCode = 12
+        versionName = "0.6.0"
         // Three languages from the start. Adding one later means auditing every
         // string, and it never gets done.
         androidResources.localeFilters += setOf("en", "es", "de")
