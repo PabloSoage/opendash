@@ -110,17 +110,10 @@ class Sm3Client(
      * Open the socket and greet. Returns what the device says it is, which
      * doubles as proof the link works before anything else is attempted.
      */
-    fun connect(timeoutMs: Int = 4000): Identity = lock.withLock {
+    fun connect(timeoutMs: Int = 4000, attempts: Int = CONNECT_ATTEMPTS): Identity = lock.withLock {
         closeLocked()
         lastFault = null
-        val s = Socket()
-        try {
-            bindSocket?.invoke(s)
-            s.connect(InetSocketAddress(host, port), timeoutMs)
-        } catch (e: Exception) {
-            try { s.close() } catch (_: Exception) {}
-            throw e
-        }
+        val s = openSocket(timeoutMs, attempts)
         s.soTimeout = READ_SLICE_MS
         s.tcpNoDelay = true
         socket = s
@@ -136,6 +129,28 @@ class Sm3Client(
             throw IOException("the adapter did not answer the greeting")
         }
         identity(reply)
+    }
+
+    /**
+     * A connected socket. While the phone has no route to the adapter, which is
+     * how it is for a moment after joining its Wi-Fi, it waits a second and
+     * tries again, as the manufacturer's own library does. Any other failure is
+     * final: only this one is known not to have reached the adapter.
+     */
+    private fun openSocket(timeoutMs: Int, attempts: Int): Socket {
+        var left = attempts
+        while (true) {
+            val s = Socket()
+            try {
+                bindSocket?.invoke(s)
+                s.connect(InetSocketAddress(host, port), timeoutMs)
+                return s
+            } catch (e: Exception) {
+                try { s.close() } catch (_: Exception) {}
+                if (--left <= 0 || !noRouteYet(e)) throw e
+            }
+            Thread.sleep(CONNECT_PAUSE_MS)
+        }
     }
 
     /**
@@ -357,7 +372,7 @@ class Sm3Client(
         if (!saidGoodbye) {
             // Reentrant: connect and openChannel take this same lock.
             try {
-                connect(RECONNECT_TO_RELEASE_MS)
+                connect(RECONNECT_TO_RELEASE_MS, attempts = 1)
                 openChannel()
                 releaseLocked()
             } catch (_: Exception) {
@@ -801,6 +816,19 @@ class Sm3Client(
     companion object {
         const val DEFAULT_HOST = "192.168.81.1"
         const val DEFAULT_PORT = 777
+
+        /** The manufacturer's numbers for a network that is not up yet. */
+        const val CONNECT_ATTEMPTS = 3
+        const val CONNECT_PAUSE_MS = 1000L
+
+        /** Whether a connection failed because the system had no way to send it. */
+        internal fun noRouteYet(e: Throwable): Boolean =
+            generateSequence(e) { it.cause }.take(8).any { cause ->
+                cause is java.net.NoRouteToHostException ||
+                    NO_ROUTE.any { cause.message?.contains(it, ignoreCase = true) == true }
+            }
+
+        private val NO_ROUTE = listOf("ENETUNREACH", "EHOSTUNREACH", "Network is unreachable")
         private const val OP_FRAMES = 0xfe
 
         /** Where in [Recorded.opening] the CAN channel starts, past the greeting. */
